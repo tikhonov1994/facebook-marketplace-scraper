@@ -374,3 +374,66 @@ async def test_processes_ephemeral_tiles_before_scroll_and_category_change(offli
     ))
     await collector._fetch_from_context(offline_page.context, set(), on_listing=save)
     assert events == ["rent", "101", "102", "sale"]
+
+
+@pytest.mark.parametrize("cover", ["partial", "duplicate", "nested"])
+async def test_card_click_uses_only_exposed_link_and_waits_for_description(offline_page, cover):
+    page = offline_page
+    markup = """<style>
+      a, button { display:block;width:240px;height:80px;position:relative }
+      .cover {position:absolute;left:70px;top:0;width:100px;height:80px;z-index:2}
+      .duplicate .cover {left:0;width:240px}
+      .duplicate a + a {margin-top:15px}
+      </style>
+      <main role="main"><div>Within 10 km</div>
+      <div class="MODE" style="position:relative">
+        <a href="/marketplace/item/42/?category_feed=1">Pattaya NESTED</a>
+        DUPLICATE
+        COVER
+      </div></main>
+      <dialog role="dialog"><h1>Apartment</h1><div>Listed today</div></dialog>
+      <script>
+      window.badClicks = 0;
+      document.querySelectorAll('.cover').forEach(el=>el.onclick=e=>{
+          e.preventDefault();e.stopPropagation();badClicks++;
+      });
+      document.querySelectorAll('a').forEach(a=>a.onclick=e=>{
+        e.preventDefault();
+        const d=document.querySelector('dialog');
+        d.showModal();
+        setTimeout(()=>{
+          d.insertAdjacentHTML('beforeend','<div>Description</div><div>Rental</div><button>See more</button>');
+          const b=d.querySelector('button');
+          b.onclick=()=>{
+            b.remove();
+            setTimeout(()=>d.insertAdjacentHTML('beforeend','<div>Example Residence</div>'),350);
+          };
+        },300);
+      });
+      </script>"""
+    markup = (markup.replace("MODE", cover)
+              .replace("NESTED", '<span class="cover" role="button">Badge</span>' if cover == "nested" else "")
+              .replace("DUPLICATE", '<a href="/marketplace/item/42/">Other link</a>' if cover == "duplicate" else "")
+              .replace("COVER", '<div class="cover"></div>' if cover != "nested" else ""))
+    await page.route("**/*", lambda route: route.fulfill(content_type="text/html", body=markup))
+    await page.goto("https://www.facebook.com/marketplace/")
+    collector = FacebookMarketplaceCollector(Settings(_env_file=None))
+    result = await collector._fetch_detail(page, {
+        "id": "42", "url": "https://www.facebook.com/marketplace/item/42/",
+        "feed_url": page.url, "feed_kinds": {"rent"}, "feed_label": "Pattaya",
+    })
+    assert await page.evaluate("badClicks") == 0
+    assert result.text.endswith("Example Residence")
+    assert result.raw_data["description_chars"] == len("Rental\nExample Residence")
+
+
+async def test_blocked_card_never_clicks_overlay(offline_page):
+    page = offline_page
+    await page.route("**/*", lambda route: route.fulfill(content_type="text/html", body="""
+      <a href="/marketplace/item/42/">Pattaya</a>
+      <div style="position:fixed;inset:0" onclick="window.wrong=true"></div>"""))
+    await page.goto("https://www.facebook.com/marketplace/")
+    collector = FacebookMarketplaceCollector(Settings(_env_file=None))
+    assert await collector._fetch_detail(page, {"id": "42", "feed_url": page.url}) is None
+    assert not await page.evaluate("window.wrong")
+    assert collector._outcomes["read_error"] == 1

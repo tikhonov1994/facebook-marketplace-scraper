@@ -188,6 +188,9 @@ def parse_detail_text(body: str, title: str) -> dict[str, str | None]:
         end = len(detail)
         for marker in (
             "Ещё",
+            "Еще",
+            "Показать ещё",
+            "Показать еще",
             "See more",
             "ดูเพิ่มเติม",
             "Показать перевод",
@@ -250,6 +253,82 @@ _FEED_SCROLL = """target => {
 }"""
 
 
+# Playwright offsets are relative to the padding box. Only accept points
+# actually owned by this control, excluding nested buttons and other links.
+_CLICK_POINT = """(element, center) => {
+    if (center) element.scrollIntoView({block: 'center', inline: 'nearest', behavior: 'instant'});
+    const box = element.getBoundingClientRect();
+    for (const rect of element.getClientRects()) {
+        const left = Math.max(0, rect.left), right = Math.min(innerWidth, rect.right);
+        const top = Math.max(0, rect.top), bottom = Math.min(innerHeight, rect.bottom);
+        if (right - left < 2 || bottom - top < 2) continue;
+        for (const fy of [0.5, 0.25, 0.75, 0.1, 0.9]) {
+            for (const fx of [0.5, 0.25, 0.75, 0.1, 0.9]) {
+                const x = left + (right - left) * fx, y = top + (bottom - top) * fy;
+                const hit = document.elementFromPoint(x, y);
+                if (!hit || !element.contains(hit)) continue;
+                const control = hit.closest('a, button, input, select, textarea, [role="button"]');
+                if (control && control !== element && element.contains(control)) continue;
+                return {x: x - box.left - element.clientLeft, y: y - box.top - element.clientTop};
+            }
+        }
+    }
+    return null;
+}"""
+
+
+async def click_visible_control(
+    page: Page, locator: Locator, *, timeout: int, item_path: str | None = None,
+) -> None:
+    """Use normal Playwright actionability checks even when a tile is partly covered."""
+    deadline = asyncio.get_running_loop().time() + timeout / 1000
+    for attempt in range(5):
+        await check_facebook_page(page)
+        for control in await locator.all():
+            remaining = int((deadline - asyncio.get_running_loop().time()) * 1000)
+            if remaining <= 0:
+                raise PlaywrightTimeoutError("Timed out locating an exposed control")
+            if item_path:
+                href = urlsplit(await control.evaluate("a => a.href", timeout=remaining))
+                if (href.hostname not in {"www.facebook.com", "facebook.com", "m.facebook.com"}
+                        or href.scheme != "https" or href.path.rstrip("/") != item_path):
+                    continue
+            point = await control.evaluate(_CLICK_POINT, attempt == 1, timeout=remaining)
+            if point is not None:
+                await control.click(position=point, timeout=remaining)
+                return
+        if attempt < 4:
+            await page.wait_for_timeout(250)
+    raise PlaywrightTimeoutError("Control is covered or no longer visible")
+
+
+_MORE = re.compile(r"^(?:See more|Ещё|Еще|Показать ещё|Показать еще|ดูเพิ่มเติม)$", re.IGNORECASE)
+
+
+async def _read_listing_body(page: Page, root: Locator, title: str) -> str:
+    # The heading and publication date can precede the description.
+    for attempt in range(5):
+        if attempt:
+            await page.wait_for_timeout(500)
+            await check_facebook_page(page)
+        body = await root.inner_text(timeout=5000)
+        more = root.get_by_text(_MORE)
+        if await more.count() == 1 and await more.is_visible():
+            await click_visible_control(page, more, timeout=3000)
+            before = parse_detail_text(body, title)["description"]
+            for _ in range(6):
+                await page.wait_for_timeout(250)
+                await check_facebook_page(page)
+                body = await root.inner_text(timeout=5000)
+                description = parse_detail_text(body, title)["description"]
+                if description and description != before and not await more.is_visible():
+                    break
+            return body
+        if parse_detail_text(body, title)["description"]:
+            break
+    return body
+
+
 async def _open_from_feed(page: Page, candidate: dict, timeout: int) -> Locator:
     feed = candidate["feed_url"]
     if page.url != feed:
@@ -259,17 +338,12 @@ async def _open_from_feed(page: Page, candidate: dict, timeout: int) -> Locator:
     path = f"/marketplace/item/{item}"
     link = page.locator(
         f'a[href*="{path}/"]:visible, a[href$="{path}"]:visible, a[href*="{path}?"]:visible'
-    ).first
+    )
     if not await link.count():
         raise PlaywrightError("Listing left the current feed")
-    href = urlsplit(await link.evaluate("a => a.href", timeout=timeout))
-    if (href.hostname not in {"www.facebook.com", "facebook.com", "m.facebook.com"}
-            or href.scheme != "https" or href.path.rstrip("/") != path):
-        raise PlaywrightError("Unexpected listing link")
-    await link.scroll_into_view_if_needed(timeout=timeout)
     candidate["return_offset"] = (await page.evaluate(_FEED_SCROLL))[0]
     feed_heading = await page.locator('[role="main"] h1:visible').all_inner_texts()
-    await link.click(timeout=timeout)
+    await click_visible_control(page, link, timeout=timeout, item_path=path)
     await check_facebook_page(page)
     # A modal may leave the feed URL unchanged. Never read the feed's own heading.
     await page.wait_for_function(
@@ -744,11 +818,7 @@ class FacebookMarketplaceCollector:
             if "feed_url" in candidate:
                 root = await _open_from_feed(page, candidate, navigation_timeout)
                 title = (await root.locator("h1").first.inner_text(timeout=5000)).strip()
-                more = root.get_by_text(re.compile(r"^(See more|Ещё|ดูเพิ่มเติม)$"))
-                if await more.count() == 1 and await more.is_visible():
-                    await more.click(timeout=3000)
-                    await check_facebook_page(page)
-                body = await root.inner_text(timeout=5000)
+                body = await _read_listing_body(page, root, title)
             else:
                 await page.goto(candidate["url"], wait_until="commit", timeout=navigation_timeout)
                 await page.wait_for_timeout(1200)
@@ -813,6 +883,7 @@ class FacebookMarketplaceCollector:
                 "seller_profile_url": seller_profile_url,
                 "feed_kinds": sorted(candidate["feed_kinds"]),
                 "feed_label": candidate["feed_label"],
+                "description_chars": len(description or ""),
                 "marketplace_price_label": price_label,
                 "published_label": published_label,
                 "published_at_is_approximate": True,

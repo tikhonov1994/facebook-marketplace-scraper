@@ -209,9 +209,13 @@ async def test_known_listings_are_seen_without_opening_details(monkeypatch, incl
     rows = [{"id": "known"}]
     if include_new:
         rows.append({"id": "new"})
-    monkeypatch.setattr(collector, "_collect_candidates", AsyncMock(side_effect=[
-        [dict(row) for row in rows], [dict(row) for row in rows],
-    ]))
+
+    async def search(page, category, *, visit):
+        for row in rows:
+            await visit(dict(row))
+        return rows
+
+    monkeypatch.setattr(collector, "_collect_candidates", search)
     advertisement = _advertisement(published_at=datetime(2026, 10, 21, tzinfo=UTC))
     fetch_detail = AsyncMock(return_value=advertisement)
     monkeypatch.setattr(collector, "_fetch_detail", fetch_detail)

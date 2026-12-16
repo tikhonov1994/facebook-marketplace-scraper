@@ -54,8 +54,8 @@ async def test_price_ranges_are_bounded_disjoint_and_deduplicated(monkeypatch):
     monkeypatch.setattr(collector, "_collect_candidates", search)
     result = await collector._search_category(AsyncMock(), "propertyrentals")
     assert [item["id"] for item in result] == ["1", "2", "3"]
-    assert search.call_args_list[1].kwargs == {"min_price": 0, "max_price": 10000}
-    assert search.call_args_list[2].kwargs == {"min_price": 10001, "max_price": None}
+    assert search.call_args_list[1].kwargs == {"min_price": 0, "max_price": 10000, "visit": None}
+    assert search.call_args_list[2].kwargs == {"min_price": 10001, "max_price": None, "visit": None}
     assert search.await_count == 3
 
 
@@ -66,6 +66,18 @@ async def test_price_split_requires_reliable_prices(monkeypatch):
     monkeypatch.setattr(collector, "_collect_candidates", search)
     assert await collector._search_category(AsyncMock(), "propertyrentals") == items
     search.assert_awaited_once()
+
+
+def stream(*batches, seller=False):
+    source = iter(batches)
+
+    async def emit(page, url, *, visit, **kwargs):
+        rows = next(source)
+        for row in rows:
+            await visit(dict(row, additional_visit=seller or row.get("additional_visit", False)))
+        return rows
+
+    return AsyncMock(side_effect=emit)
 
 
 @pytest.mark.parametrize("detail_limit, expected", [(1, ["1"]), (5, ["1", "2"])])
@@ -81,14 +93,14 @@ async def test_seller_discovery_uses_shared_deduplication_and_due_checks(
     monkeypatch.setattr(facebook.random, "random", lambda: 0.0)
     feed = MagicMock(close=AsyncMock())
     context = SimpleNamespace(new_page=AsyncMock(return_value=feed))
-    monkeypatch.setattr(collector, "_search_category", AsyncMock(side_effect=[
+    monkeypatch.setattr(collector, "_search_category", stream(
         [{"id": "1"}, {"id": "9"}], [{"id": "1"}],
-    ]))
+    ))
     fetch = AsyncMock(return_value=SimpleNamespace(raw_data={
         "seller_profile_url": "https://www.facebook.com/marketplace/profile/10/",
     }))
     monkeypatch.setattr(collector, "_fetch_detail", fetch)
-    seller = AsyncMock(return_value=[{"id": "1"}, {"id": "2"}, {"id": "9"}, {"id": "8"}])
+    seller = stream([{"id": "1"}, {"id": "2"}, {"id": "9"}, {"id": "8"}], seller=True)
     monkeypatch.setattr(collector, "_collect_seller_candidates", seller)
     check = AsyncMock()
     await collector._fetch_from_context(context, {"8", "9"}, check_known=check)
@@ -215,7 +227,7 @@ async def test_disabled_expansions_do_not_visit_extra_pages(monkeypatch):
     search.assert_awaited_once()
     feed = MagicMock(close=AsyncMock())
     context = SimpleNamespace(new_page=AsyncMock(return_value=feed))
-    monkeypatch.setattr(collector, "_search_category", AsyncMock(return_value=[{"id": "1"}]))
+    monkeypatch.setattr(collector, "_search_category", stream([{"id": "1"}], []))
     monkeypatch.setattr(collector, "_fetch_detail", AsyncMock(return_value=SimpleNamespace(raw_data={
         "seller_profile_url": "https://www.facebook.com/marketplace/profile/10/",
     })))
@@ -226,37 +238,31 @@ async def test_disabled_expansions_do_not_visit_extra_pages(monkeypatch):
 
 
 @pytest.mark.parametrize("enabled", [False, True])
-async def test_additional_seller_preview_reuses_queue_and_limits(monkeypatch, enabled):
-    from facebook_marketplace_scraper import collector as facebook
-
+async def test_seller_stream_shares_detail_limit(monkeypatch, enabled):
     collector = FacebookMarketplaceCollector(Settings(
         _env_file=None, facebook_detail_limit=3, facebook_photo_browsing_enabled=False,
         facebook_seller_browsing_enabled=enabled, facebook_seller_browsing_max_cards=2,
     ))
     feed = MagicMock(close=AsyncMock())
     context = SimpleNamespace(new_page=AsyncMock(return_value=feed))
-    monkeypatch.setattr(collector, "_search_category", AsyncMock(side_effect=[
+    monkeypatch.setattr(collector, "_search_category", stream(
         [{"id": "1", "additional_visit": True}], [],
-    ]))
+    ))
     fetch = AsyncMock(return_value=SimpleNamespace(raw_data={
         "seller_profile_url": "https://www.facebook.com/marketplace/profile/10/",
     }))
     monkeypatch.setattr(collector, "_fetch_detail", fetch)
-    seller = AsyncMock(return_value=[
+    seller = stream([
         {"id": "1"}, {"id": "2"}, {"id": "2"}, {"id": "9"}, {"id": "3"}, {"id": "4"},
-    ])
+    ], seller=True)
     monkeypatch.setattr(collector, "_collect_seller_candidates", seller)
-    monkeypatch.setattr(facebook.random, "randint", lambda lo, hi: hi)
-    monkeypatch.setattr(facebook.random, "sample", lambda items, count: items[-count:])
     check = AsyncMock()
     result = await collector._fetch_from_context(context, {"9"}, check_known=check)
     assert len(result) == 3
-    assert [call.args[1]["id"] for call in fetch.call_args_list] == (
-        ["1", "3", "4"] if enabled else ["1", "2", "3"]
-    )
-    seller.assert_awaited_once_with(
-        feed, "https://www.facebook.com/marketplace/profile/10/", browse=enabled,
-    )
+    assert [call.args[1]["id"] for call in fetch.call_args_list] == ["1", "2", "3"]
+    seller.assert_awaited_once()
+    assert seller.await_args.args == (feed, "https://www.facebook.com/marketplace/profile/10/")
+    assert seller.await_args.kwargs["browse"] is enabled
     check.assert_awaited_once_with(context, {"9"})
 
 
@@ -301,7 +307,7 @@ async def test_feed_scroll_modal_and_back_navigation(offline_page):
     assert [row.text for row in rows] == ["Condo\n\nFull details", "Second\n\nAnother condo"]
     assert rows[0].raw_data["feed_kinds"] == ["rent", "sale"]
     assert len(returned) == 1
-    assert "/propertyrentals/" in returned[0]
+    assert "/propertyforsale/" in returned[0]
 
 
 async def test_structured_card_waits_for_rendered_link(offline_page):
@@ -320,8 +326,51 @@ async def test_structured_card_waits_for_rendered_link(offline_page):
     }</script>""".replace("PAYLOAD", json.dumps(batch(listing("42"), more=False)))
     await offline_page.route("**/*", lambda route: route.fulfill(content_type="text/html", body=html))
     collector = FacebookMarketplaceCollector(Settings(_env_file=None, facebook_max_scrolls=4))
-    candidate, = await collector._collect_candidates(offline_page, "propertyrentals")
-    candidate["feed_kinds"] = {"rent"}
-    row = await collector._fetch_detail(offline_page, candidate)
+    saved = []
+
+    async def visit(candidate):
+        candidate["feed_kinds"] = {"rent"}
+        saved.append(await collector._fetch_detail(offline_page, candidate))
+        await offline_page.keyboard.press("Escape")
+
+    await collector._collect_candidates(offline_page, "propertyrentals", visit=visit)
+    row, = saved
     assert row.external_id == "42"
     assert row.title == "Late card"
+
+
+async def test_processes_ephemeral_tiles_before_scroll_and_category_change(offline_page):
+    events = []
+    html = """
+    <div>Within 10 km</div><main role="main"><h1>Feed</h1>
+    <a id="tile" href="/marketplace/item/101/?category_feed=1">Pattaya</a>
+    <div style="height:4000px"></div></main>
+    <dialog role="dialog"><h1>Condo</h1><div>Listed today</div></dialog>
+    <script>
+    const tile = document.querySelector('#tile');
+    tile.onclick = e => {e.preventDefault();document.querySelector('dialog').showModal()};
+    onscroll = () => {
+        if (scrollY > 0) {
+            tile.href = '/marketplace/item/102/?category_feed=1';
+            tile.style.position = 'fixed';
+            tile.style.top = '20px';
+        }
+    };
+    </script>"""
+
+    async def respond(route):
+        kind = "rent" if "propertyrentals" in route.request.url else "sale"
+        events.append(kind)
+        await route.fulfill(content_type="text/html", body=html if kind == "rent"
+                            else "<div>Within 10 km</div>")
+
+    async def save(row):
+        events.append(row.external_id)
+
+    await offline_page.context.route("**/*", respond)
+    collector = FacebookMarketplaceCollector(Settings(
+        _env_file=None, facebook_max_scrolls=1, facebook_price_split_enabled=False,
+        facebook_seller_listings_enabled=False,
+    ))
+    await collector._fetch_from_context(offline_page.context, set(), on_listing=save)
+    assert events == ["rent", "101", "102", "sale"]

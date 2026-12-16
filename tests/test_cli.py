@@ -134,14 +134,18 @@ async def test_resume_after_interrupt_and_failed_export(tmp_path, monkeypatch):
         yield None
 
     async def run(self, context, known, *, on_listing, check_known):
+        results = []
         for identifier in ["1", "2"]:
             if identifier not in known:
                 opened.append(identifier)
-                await on_listing(RawAdvertisement(
-                    source=self.name, external_id=identifier, text="Condo",
-                ))
+                raw = RawAdvertisement(source=self.name, external_id=identifier, text="Condo",
+                                       raw_data={"feed_kinds": ["rent"]})
+                await on_listing(raw)
+                raw.raw_data["feed_kinds"] = ["rent", "sale"]
+                results.append(raw)
                 if identifier == "1":
                     raise ConnectionError("stopped")
+        return results
 
     monkeypatch.setattr(cls, "browser_context", browser)
     monkeypatch.setattr(cls, "_fetch_from_context", run)
@@ -156,5 +160,6 @@ async def test_resume_after_interrupt_and_failed_export(tmp_path, monkeypatch):
     assert not output.exists()
     assert await cli.collect(output) == 2
     assert [row["external_id"] for row in json.loads(output.read_text())] == ["1", "2"]
+    assert json.loads(output.read_text())[1]["raw_data"]["feed_kinds"] == ["rent", "sale"]
     assert await cli.collect(tmp_path / "next.json") == 0
     assert opened == ["1", "2"]

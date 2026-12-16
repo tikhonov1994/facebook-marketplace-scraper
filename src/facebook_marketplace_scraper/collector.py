@@ -253,29 +253,16 @@ _FEED_SCROLL = """target => {
 async def _open_from_feed(page: Page, candidate: dict, timeout: int) -> Locator:
     feed = candidate["feed_url"]
     if page.url != feed:
-        await page.goto(feed, wait_until="domcontentloaded", timeout=timeout)
+        raise PlaywrightError("Feed changed before opening listing")
     await check_facebook_page(page)
     item = candidate["id"]
     path = f"/marketplace/item/{item}"
     link = page.locator(
         f'a[href*="{path}/"]:visible, a[href$="{path}"]:visible, a[href*="{path}?"]:visible'
     ).first
-    # Structured results can arrive before their tiles are rendered.
     if not await link.count():
-        await page.evaluate(_FEED_SCROLL, candidate["feed_offset"])
-        previous = None
-        for _ in range(candidate["scroll_limit"] + 1):
-            await page.wait_for_timeout(500)
-            await check_facebook_page(page)
-            if await link.count():
-                break
-            position = await page.evaluate(_FEED_SCROLL)
-            if position == previous:
-                break
-            previous = position
-            await page.evaluate(_FEED_SCROLL, "next")
-        await link.wait_for(state="visible", timeout=2000)
-    href = urlsplit(await link.evaluate("a => a.href"))
+        raise PlaywrightError("Listing left the current feed")
+    href = urlsplit(await link.evaluate("a => a.href", timeout=timeout))
     if (href.hostname not in {"www.facebook.com", "facebook.com", "m.facebook.com"}
             or href.scheme != "https" or href.path.rstrip("/") != path):
         raise PlaywrightError("Unexpected listing link")
@@ -365,12 +352,18 @@ class FacebookMarketplaceCollector:
 
             try:
                 async with self.browser_context() as context:
-                    await self._fetch_from_context(
+                    collected = await self._fetch_from_context(
                         context, known, check_known=check_known, on_listing=save_listing,
                     )
             except (FacebookRestrictionError, FacebookSessionExpiredError):
                 self.pause_path.touch(mode=0o600)
                 raise
+            # A later category can add provenance after the first durable write.
+            with db:
+                db.executemany("UPDATE listings SET pending = ? WHERE id = ?", (
+                    (row.model_dump_json(), row.external_id) for row in collected or ()
+                    if len((row.raw_data or {}).get("feed_kinds", [])) > 1
+                ))
             rows = [
                 RawAdvertisement.model_validate_json(payload)
                 for payload, in db.execute(
@@ -448,126 +441,91 @@ class FacebookMarketplaceCollector:
     ) -> list[RawAdvertisement]:
         self.run_id = uuid.uuid4().hex
         self._outcomes.clear()
-        attempted = 0
+        self.seen_external_ids = set()
         completed = False
         page = await context.new_page()
-        candidates: dict[str, dict[str, Any]] = {}
-        visited_sellers: set[str] = set()
+        attempted: set[str] = set()
+        kinds: dict[str, set[str]] = {}
+        advertisements: dict[str, RawAdvertisement] = {}
+        sellers: dict[str, bool] = {}
         browsing_visits = 0
+        listing_type: str | None = None
+
+        async def visit(candidate):
+            nonlocal browsing_visits
+            identifier = candidate["id"]
+            categories = kinds.setdefault(identifier, set())
+            if listing_type:
+                categories.add(listing_type)
+            if identifier in known_external_ids:
+                self.seen_external_ids.add(identifier)
+                return
+            if identifier in attempted or len(attempted) >= self._settings.facebook_detail_limit:
+                return
+            attempted.add(identifier)
+            candidate["feed_kinds"] = categories
+            if len(attempted) == 1 or len(attempted) % 10 == 0:
+                logger.info("Facebook details attempted=%d limit=%d", len(attempted),
+                            self._settings.facebook_detail_limit)
+            advertisement = await self._fetch_detail(page, candidate)
+            if advertisement is not None:
+                if on_listing:
+                    await on_listing(advertisement)
+                advertisements[identifier] = advertisement
+                if (candidate.get("additional_visit")
+                        and self._settings.facebook_photo_browsing_enabled
+                        and browsing_visits < self._settings.facebook_photo_browsing_visit_limit
+                        and random.random() < 0.5):
+                    browsing_visits += 1
+                    await browse_listing_photos(
+                        page, check_facebook_page,
+                        max_steps=self._settings.facebook_photo_browsing_max_steps,
+                    )
+                seller = (advertisement.raw_data or {}).get("seller_profile_url")
+                if (seller and self._settings.facebook_seller_listings_enabled
+                        and len(sellers) < self._settings.facebook_seller_page_limit):
+                    sellers.setdefault(seller, bool(candidate.get("additional_visit")
+                                                    and self._settings.facebook_seller_browsing_enabled))
+            # A failed read can also leave a dialog or a full details page open.
+            if "return_offset" in candidate:
+                try:
+                    await _return_to_feed(page, candidate)
+                except PlaywrightError:
+                    await check_facebook_page(page)
+                    logger.warning("Restoring feed after failed return from %s", identifier)
+                    await page.goto(candidate["feed_url"], wait_until="domcontentloaded")
+                    await check_facebook_page(page)
+                    await page.evaluate(_FEED_SCROLL, candidate["return_offset"])
+
         try:
             for listing_type, category in FACEBOOK_CATEGORIES.items():
-                for candidate in await self._search_category(page, category):
-                    existing = candidates.get(candidate["id"])
-                    if existing:
-                        existing["feed_kinds"].add(listing_type)
-                    else:
-                        candidate["feed_kinds"] = {listing_type}
-                        candidates[candidate["id"]] = candidate
-
-            self.seen_external_ids = set(candidates) & known_external_ids
-            new_candidates = [
-                candidate for item_id, candidate in candidates.items()
-                if item_id not in known_external_ids
-            ]
-            logger.info(
-                "Facebook found %d candidates; %d require detail collection",
-                len(candidates),
-                len(new_candidates),
-            )
-            advertisements: list[RawAdvertisement] = []
-            for index, candidate in enumerate(new_candidates, start=1):
-                if attempted >= self._settings.facebook_detail_limit:
-                    break
-                if index == 1 or index % 10 == 0:
-                    logger.info(
-                        "Collecting Facebook details %d/%d",
-                        index,
-                        len(new_candidates),
-                    )
-                if page is None:
-                    page = await context.new_page()
-                attempted += 1
-                read_errors = self._outcomes["read_error"]
-                advertisement = await self._fetch_detail(page, candidate)
-                if advertisement is not None:
-                    if on_listing:
-                        await on_listing(advertisement)
-                    advertisements.append(advertisement)
-                    if (candidate.get("additional_visit")
-                            and self._settings.facebook_photo_browsing_enabled
-                            and browsing_visits < self._settings.facebook_photo_browsing_visit_limit
-                            and random.random() < 0.5):
-                        browsing_visits += 1
-                        await browse_listing_photos(
-                            page, check_facebook_page,
-                            max_steps=self._settings.facebook_photo_browsing_max_steps,
-                        )
-                    if "return_offset" in candidate:
-                        try:
-                            await _return_to_feed(page, candidate)
-                        except PlaywrightError:
-                            logger.warning("Could not restore Facebook feed after %s", candidate["id"])
-                            await close_browser_resource(page.close(), "facebook failed return")
-                            page = None
-                            continue
-                    seller_url = (advertisement.raw_data or {}).get("seller_profile_url")
-                    if (self._settings.facebook_seller_listings_enabled and seller_url
-                            and seller_url not in visited_sellers
-                            and len(visited_sellers) < self._settings.facebook_seller_page_limit):
-                        visited_sellers.add(seller_url)
-                        browse_seller = bool(
-                            candidate.get("additional_visit")
-                            and self._settings.facebook_seller_browsing_enabled
-                        )
-                        seller_items = await self._collect_seller_candidates(
-                            page, seller_url, browse=browse_seller,
-                        )
-                        discovered = []
-                        for item in seller_items:
-                            if item["id"] in known_external_ids:
-                                self.seen_external_ids.add(item["id"])
-                            elif item["id"] not in candidates:
-                                # A seller can offer both rent and sale: do not inherit the
-                                # originating card's category as evidence for these cards.
-                                item["additional_visit"] = True
-                                item["feed_kinds"] = set()
-                                candidates[item["id"]] = item
-                                discovered.append(item)
-                        # Preview a few new seller cards next, using the same queue
-                        # and global detail limit rather than a second detail reader.
-                        preview = []
-                        if browse_seller and discovered:
-                            count = random.randint(1, min(
-                                len(discovered), self._settings.facebook_seller_browsing_max_cards,
-                            ))
-                            preview = random.sample(discovered, count)
-                        preview_ids = {item["id"] for item in preview}
-                        new_candidates[index:index] = preview
-                        new_candidates.extend(
-                            item for item in discovered if item["id"] not in preview_ids
-                        )
-                if self._outcomes["read_error"] > read_errors:
-                    # A timed-out navigation can still be running. Reusing this
-                    # tab makes subsequent goto calls interrupt one another.
-                    await close_browser_resource(page.close(), "facebook failed detail")
-                    page = None
+                await self._search_category(page, category, visit=visit)
+            # Do not navigate away from a live results page to inspect a seller.
+            listing_type = None
+            visited = set()
+            while len(visited) < len(sellers):
+                seller = next(url for url in sellers if url not in visited)
+                visited.add(seller)
+                await self._collect_seller_candidates(page, seller, browse=sellers[seller], visit=visit)
+            for identifier, advertisement in advertisements.items():
+                if advertisement.raw_data is not None:
+                    advertisement.raw_data["feed_kinds"] = sorted(kinds[identifier])
             if check_known and self.seen_external_ids:
                 await check_known(context, self.seen_external_ids)
             completed = True
-            return advertisements
+            return list(advertisements.values())
         finally:
             logger.info(
                 "Facebook collection summary run=%s completed=%s candidates=%d known=%d "
                 "attempted=%d outcomes=%s",
-                self.run_id, completed, len(candidates),
-                len(set(candidates) & known_external_ids), attempted,
+                self.run_id, completed, len(kinds),
+                len(self.seen_external_ids), len(attempted),
                 json.dumps(dict(self._outcomes), sort_keys=True),
             )
-            if page is not None:
-                await close_browser_resource(page.close(), "facebook collection page")
+            await close_browser_resource(page.close(), "facebook collection page")
 
-    async def _search_category(self, page: Page, category: str):
-        initial = await self._collect_candidates(page, category)
+    async def _search_category(self, page: Page, category: str, *, visit=None):
+        initial = await self._collect_candidates(page, category, visit=visit)
         found = {item["id"]: item for item in initial}
         if not self._settings.facebook_price_split_enabled:
             return initial
@@ -592,7 +550,7 @@ class FacebookMarketplaceCollector:
             for minimum, maximum in ((lower, midpoint), (midpoint + 1, upper)):
                 await page.wait_for_timeout(self._settings.facebook_check_pause_seconds * 1000)
                 batch = await self._collect_candidates(
-                    page, category, min_price=minimum, max_price=maximum,
+                    page, category, min_price=minimum, max_price=maximum, visit=visit,
                 )
                 searches += 1
                 for item in batch:
@@ -602,7 +560,7 @@ class FacebookMarketplaceCollector:
         return list(found.values())
 
     async def _collect_candidates(
-        self, page: Page, category: str, *, min_price=None, max_price=None,
+        self, page: Page, category: str, *, min_price=None, max_price=None, visit=None,
     ) -> list[dict[str, Any]]:
         location_id = self._settings.facebook_location_id
         url = (
@@ -614,11 +572,15 @@ class FacebookMarketplaceCollector:
             url += f"&minPrice={min_price}"
         if max_price is not None:
             url += f"&maxPrice={max_price}"
-        return await self._read_candidate_page(page, url, require_radius=True)
+        return await self._read_candidate_page(
+            page, url, require_radius=True, additional=min_price is not None, visit=visit,
+        )
 
-    async def _collect_seller_candidates(self, page: Page, url: str, *, browse=False):
+    async def _collect_seller_candidates(self, page: Page, url: str, *, browse=False, visit=None):
         try:
-            return await self._read_candidate_page(page, url, require_radius=False, browse=browse)
+            return await self._read_candidate_page(
+                page, url, require_radius=False, browse=browse, additional=True, visit=visit,
+            )
         except PlaywrightError:
             # Do not hide challenges behind an optional enrichment failure.
             await check_facebook_page(page)
@@ -677,6 +639,7 @@ class FacebookMarketplaceCollector:
 
     async def _read_candidate_page(
         self, page: Page, url: str, *, require_radius: bool, browse: bool = False,
+        additional: bool = False, visit=None,
     ):
         limit = self._settings.facebook_history_limit
         candidates = {}
@@ -697,45 +660,72 @@ class FacebookMarketplaceCollector:
             await capture.embedded()
             unchanged = 0
             previous_progress = None
-            feed_url = page.url
+            priority_ids = []
             scroll_limit = (min(self._settings.facebook_max_scrolls, random.randint(2, 4))
                             if browse else self._settings.facebook_max_scrolls)
-            for step in range(scroll_limit + 1):
+            rendered = set()
+            selector = ('a[href*="/marketplace/item/"]:visible' if require_radius else
+                        '[role="main"] a[href*="/marketplace/item/"]:visible')
+            step = 0
+            while True:
                 await check_facebook_page(page)
                 await capture.drain()
                 for item in capture.candidates.values():
                     if is_local_marketplace_label(item["feed_location"]):
                         candidates[item["id"]] = item
-                # DOM fills only missing IDs; network data keeps its structured price.
-                selector = ('a[href*="/marketplace/item/"][href*="category_feed"]'
-                            if require_radius else '[role="main"] a[href*="/marketplace/item/"]')
                 rows = await page.locator(selector).evaluate_all(
                     """elements => elements.map(element => ({
                         href: element.href,
                         label: element.getAttribute('aria-label') || element.innerText || ''
                     }))"""
                 )
+                batch = {}
                 for row in rows:
-                    match = re.search(r"/marketplace/item/(\d+)/", row["href"])
-                    if match and is_local_marketplace_label(row["label"]):
-                        item_id = match.group(1)
-                        candidates.setdefault(item_id, {
+                    parsed = urlsplit(row["href"])
+                    match = re.fullmatch(r"/marketplace/item/(\d+)/?", parsed.path)
+                    if not match or parsed.hostname not in {"www.facebook.com", "facebook.com", "m.facebook.com"}:
+                        continue
+                    item_id = match[1]
+                    if item_id in rendered:
+                        continue
+                    if item_id not in candidates:
+                        if require_radius and "category_feed" not in row["href"]:
+                            continue
+                        if not is_local_marketplace_label(row["label"]):
+                            continue
+                        candidates[item_id] = {
                             "id": item_id,
                             "url": f"https://www.facebook.com/marketplace/item/{item_id}/",
                             "feed_label": row["label"],
-                        })
+                        }
+                    batch[item_id] = candidates[item_id]
+                if batch:
+                    if browse and not rendered:
+                        count = min(len(batch), self._settings.facebook_seller_browsing_max_cards)
+                        priority_ids = random.sample(list(batch), count)
+                    items = [batch.pop(key) for key in priority_ids if key in batch]
+                    items.extend(batch.values())
+                    for item in items[:limit - len(rendered)]:
+                        current = dict(item, feed_url=page.url, additional_visit=additional)
+                        if visit:
+                            await visit(current)
+                        rendered.add(item["id"])
+                        if "return_offset" in current:
+                            break
+                    if len(rendered) >= limit:
+                        break
+                    # Returning from a card can replace the tiles at the same scroll offset.
+                    if visit:
+                        continue
                 offset, height = await page.evaluate(_FEED_SCROLL)
-                for item in candidates.values():
-                    if "feed_url" not in item:
-                        item.update(feed_url=feed_url, scroll_limit=scroll_limit, feed_offset=offset)
-                progress = (len(candidates), capture.batches, offset, height)
+                progress = (len(rendered), capture.batches, offset, height)
                 unchanged = unchanged + 1 if progress == previous_progress else 0
                 previous_progress = progress
-                if (len(candidates) >= limit or capture.finished
-                        or unchanged >= 2 or step == scroll_limit):
+                if unchanged >= 2 or step >= scroll_limit:
                     break
                 await page.evaluate(_FEED_SCROLL, "next")
                 await page.wait_for_timeout(750)
+                step += 1
             logger.info("Facebook feed run=%s candidates=%d json=%d", self.run_id,
                         len(candidates), len(capture.candidates))
             return list(candidates.values())[:limit]

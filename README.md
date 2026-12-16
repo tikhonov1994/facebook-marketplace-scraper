@@ -78,7 +78,10 @@ one month** before requiring a new manual login. This is an observed range, not 
 guaranteed session lifetime.
 
 The output is a UTF-8 JSON array. An existing output file is never overwritten.
-The collector opens each listing through its feed link and returns to the feed.
+The collector opens new listings as their links appear, saves each result and
+checks the current feed again before scrolling. JSON-only results can supply
+prices for search ranges but consume no detail budget until a link appears.
+Seller feeds are visited after category and price-range searches.
 It saves each successfully read listing in a local SQLite database alongside
 the storage state (default `data/facebook/storage_state.json.progress/history.sqlite3`).
 The next run searches again, skips saved IDs and includes pending rows from

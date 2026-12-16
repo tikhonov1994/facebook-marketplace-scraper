@@ -202,11 +202,8 @@ async def test_known_listings_are_seen_without_opening_details(monkeypatch, incl
     collector = FacebookMarketplaceCollector(Settings())
     feed_page = MagicMock()
     feed_page.close = AsyncMock()
-    feed_page.is_closed.return_value = True
-    detail_page = MagicMock()
-    detail_page.close = AsyncMock()
     context = MagicMock()
-    context.new_page = AsyncMock(side_effect=[feed_page, detail_page])
+    context.new_page = AsyncMock(return_value=feed_page)
 
     # The same listing can appear in both categories; only new IDs need a detail read.
     rows = [{"id": "known"}]
@@ -230,9 +227,9 @@ async def test_known_listings_are_seen_without_opening_details(monkeypatch, incl
     if include_new:
         assert result == [advertisement]
         fetch_detail.assert_awaited_once_with(
-            detail_page, {"id": "new", "feed_kinds": {"rent", "sale"}},
+            feed_page, {"id": "new", "feed_kinds": {"rent", "sale"}},
         )
-        assert context.new_page.await_count == 2
+        assert context.new_page.await_count == 1
     else:
         assert result == []
         fetch_detail.assert_not_awaited()
@@ -260,6 +257,7 @@ async def test_detail_diagnostics_preserve_filtering(label, reason, accepted, ca
 
     collector = FacebookMarketplaceCollector(Settings())
     page = MagicMock()
+    page.locator.return_value.count = AsyncMock(return_value=0)
     page.url = "https://www.facebook.com/marketplace/item/123/"
     page.goto = AsyncMock()
     page.evaluate = AsyncMock(return_value={"urls": [], "complete": False})
@@ -267,6 +265,7 @@ async def test_detail_diagnostics_preserve_filtering(label, reason, accepted, ca
     title = MagicMock()
     title.last.inner_text = AsyncMock(return_value="Private title")
     body = MagicMock()
+    body.count = AsyncMock(return_value=0)
     body.inner_text = AsyncMock(
         return_value=f"Private title\n{label}\nDescription\nPrivate description"
     )
@@ -304,6 +303,7 @@ async def test_detail_waits_for_late_date_and_accepts_previous_day(monkeypatch):
     monkeypatch.setattr(facebook, "datetime", Clock)
     collector = facebook.FacebookMarketplaceCollector(Settings())
     page = MagicMock()
+    page.locator.return_value.count = AsyncMock(return_value=0)
     page.url = "https://www.facebook.com/marketplace/item/123/"
     page.goto = AsyncMock()
     page.evaluate = AsyncMock(return_value={"urls": [], "complete": False})
@@ -311,6 +311,7 @@ async def test_detail_waits_for_late_date_and_accepts_previous_day(monkeypatch):
     heading = MagicMock()
     heading.last.inner_text = AsyncMock(return_value="Condo")
     body = MagicMock()
+    body.count = AsyncMock(return_value=0)
     body.inner_text = AsyncMock(side_effect=[
         "Condo", "Condo\nОпубликовано 18 часов назад\nОписание\nSea view",
     ])
@@ -385,6 +386,7 @@ async def test_detail_restriction_aborts_before_reading_heading():
     from facebook_marketplace_scraper.config import Settings
 
     page = MagicMock()
+    page.locator.return_value.count = AsyncMock(return_value=0)
     page.url = "https://www.facebook.com/marketplace/item/123/"
     page.goto = AsyncMock()
     page.wait_for_timeout = AsyncMock()
@@ -408,6 +410,7 @@ async def test_feed_navigation_timeout_still_detects_checkpoint():
     from facebook_marketplace_scraper.config import Settings
 
     page = MagicMock()
+    page.locator.return_value.count = AsyncMock(return_value=0)
     page.url = "https://www.facebook.com/checkpoint/123"
     page.goto = AsyncMock(side_effect=PlaywrightTimeoutError("navigation timed out"))
     collector = FacebookMarketplaceCollector(Settings())
@@ -430,6 +433,7 @@ async def test_radius_failure_saves_diagnostics_without_masking_error(tmp_path, 
         facebook_storage_state=str(tmp_path / "storage_state.json"),
     ))
     page = MagicMock()
+    page.locator.return_value.count = AsyncMock(return_value=0)
     page.url = "https://www.facebook.com/marketplace/112306758786227/propertyrentals/"
     page.goto = AsyncMock()
     page.wait_for_timeout = AsyncMock()
@@ -483,6 +487,7 @@ async def test_search_radius_waits_for_loading_and_checks_access(tmp_path, outco
     ))
     collector._save_radius_diagnostics = AsyncMock()
     page = MagicMock()
+    page.locator.return_value.count = AsyncMock(return_value=0)
     page.url = "https://www.facebook.com/marketplace/"
     page.wait_for_timeout = AsyncMock()
     reads = 0
@@ -548,3 +553,17 @@ async def test_browser_context_only_collector_saves_session(tmp_path, monkeypatc
     assert save.await_count == int(persist)
     context.close.assert_awaited_once()
     browser.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_visible_login_form_stops_collection_without_redirect():
+    from unittest.mock import AsyncMock, MagicMock
+
+    from facebook_marketplace_scraper.collector import FacebookSessionExpiredError, check_facebook_page
+
+    page = MagicMock(url="https://www.facebook.com/marketplace/")
+    page.locator.return_value.inner_text = AsyncMock(return_value="Marketplace")
+    page.locator.return_value.count = AsyncMock(return_value=1)
+    with pytest.raises(FacebookSessionExpiredError):
+        await check_facebook_page(page)
+    page.locator.assert_called_with('input[type="password"]:visible')

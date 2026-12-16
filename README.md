@@ -78,6 +78,14 @@ one month** before requiring a new manual login. This is an observed range, not 
 guaranteed session lifetime.
 
 The output is a UTF-8 JSON array. An existing output file is never overwritten.
+The collector opens each listing through its feed link and returns to the feed.
+It saves each successfully read listing in a local SQLite database alongside
+the storage state (default `data/facebook/storage_state.json.progress/history.sqlite3`).
+The next run searches again, skips saved IDs and includes pending rows from
+interrupted runs in the next successful export. Once exported, only IDs remain.
+The same history applies to library calls. Returning from `fetch()` counts as
+delivery unless you pass an `export` callback that raises on failure.
+Use `--known-ids` for listings collected before this history was created.
 To skip previously collected IDs, create a JSON array such as `["123", "456"]`:
 
 ```sh
@@ -86,8 +94,12 @@ facebook-scraper collect --known-ids output/known-ids.json --output output/new-l
 
 `python -m facebook_marketplace_scraper` supports the same commands. Each collection
 runs once; scheduling belongs to the calling application. Failed runs exit nonzero.
-Account restrictions, security challenges and expired sessions stop collection;
-the tool does not solve challenges or automatically renew a login.
+When collection detects an account restriction, security check or login prompt,
+it creates an empty `.paused` file next to the configured storage state
+(default `data/facebook/storage_state.json.paused`). Subsequent calls to
+`collect` or `fetch()` stop before opening a browser. Review the account manually.
+Once access is restored, run `facebook-scraper login` and confirm Marketplace is
+visible. The pause clears only after the login check and session save succeed.
 
 ## Python API
 

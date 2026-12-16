@@ -5,17 +5,18 @@ import json
 import logging
 import random
 import re
+import sqlite3
 import uuid
 from collections import Counter
 from collections.abc import Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
-from playwright.async_api import BrowserContext, Page
+from playwright.async_api import BrowserContext, Locator, Page
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
@@ -107,8 +108,8 @@ async def check_facebook_page(page: Page) -> str:
     check_facebook_restriction(page.url)
     text = await page.locator("body").inner_text(timeout=7000)
     check_facebook_restriction(page.url, text)
-    if "/login" in urlsplit(page.url).path:
-        raise FacebookSessionExpiredError("Facebook session expired; run facebook_login again")
+    if "/login" in urlsplit(page.url).path or await page.locator('input[type="password"]:visible').count():
+        raise FacebookSessionExpiredError("Facebook requests login")
     return text
 
 
@@ -234,6 +235,94 @@ async def save_refreshed_storage_state(
         temporary.unlink(missing_ok=True)
 
 
+# Some layouts scroll inside the results panel instead of the window.
+_FEED_SCROLL = """target => {
+    let panel = document.querySelector('a[href*="/marketplace/item/"]')?.parentElement;
+    while (panel && panel !== document.body) {
+        if (panel.scrollHeight > panel.clientHeight &&
+            /auto|scroll/.test(getComputedStyle(panel).overflowY)) break;
+        panel = panel.parentElement;
+    }
+    if (!panel || panel === document.body) panel = document.scrollingElement;
+    if (target === "next") panel.scrollBy(0, Math.max(1, panel.clientHeight * 0.9));
+    else if (typeof target === "number") panel.scrollTop = target;
+    return [panel.scrollTop, panel.scrollHeight];
+}"""
+
+
+async def _open_from_feed(page: Page, candidate: dict, timeout: int) -> Locator:
+    feed = candidate["feed_url"]
+    if page.url != feed:
+        await page.goto(feed, wait_until="domcontentloaded", timeout=timeout)
+    await check_facebook_page(page)
+    item = candidate["id"]
+    path = f"/marketplace/item/{item}"
+    link = page.locator(
+        f'a[href*="{path}/"]:visible, a[href$="{path}"]:visible, a[href*="{path}?"]:visible'
+    ).first
+    # Structured results can arrive before their tiles are rendered.
+    if not await link.count():
+        await page.evaluate(_FEED_SCROLL, candidate["feed_offset"])
+        previous = None
+        for _ in range(candidate["scroll_limit"] + 1):
+            await page.wait_for_timeout(500)
+            await check_facebook_page(page)
+            if await link.count():
+                break
+            position = await page.evaluate(_FEED_SCROLL)
+            if position == previous:
+                break
+            previous = position
+            await page.evaluate(_FEED_SCROLL, "next")
+        await link.wait_for(state="visible", timeout=2000)
+    href = urlsplit(await link.evaluate("a => a.href"))
+    if (href.hostname not in {"www.facebook.com", "facebook.com", "m.facebook.com"}
+            or href.scheme != "https" or href.path.rstrip("/") != path):
+        raise PlaywrightError("Unexpected listing link")
+    await link.scroll_into_view_if_needed(timeout=timeout)
+    candidate["return_offset"] = (await page.evaluate(_FEED_SCROLL))[0]
+    feed_heading = await page.locator('[role="main"] h1:visible').all_inner_texts()
+    await link.click(timeout=timeout)
+    await check_facebook_page(page)
+    # A modal may leave the feed URL unchanged. Never read the feed's own heading.
+    await page.wait_for_function(
+        r"""([feed, path, previous]) => {
+            const visible = selector => [...document.querySelectorAll(selector)]
+                .find(node => node.getClientRects().length && node.innerText.trim());
+            const dialog = visible('[role="dialog"] h1');
+            if (location.href === feed) return !!dialog;
+            if (location.pathname.replace(/\/$/, '') !== path) return false;
+            const heading = visible('[role="main"] h1');
+            return !!dialog || (heading && !previous.includes(heading.innerText));
+        }""", arg=[feed, path, feed_heading], timeout=timeout,
+    )
+    await check_facebook_page(page)
+    dialog = page.locator('[role="dialog"]:visible').filter(has=page.locator("h1")).last
+    if await dialog.count():
+        return dialog
+    return page.locator('[role="main"]:visible').filter(has=page.locator("h1")).last
+
+
+async def _return_to_feed(page: Page, candidate: dict) -> None:
+    feed = candidate["feed_url"]
+    dialog = page.locator('[role="dialog"]:visible').filter(has=page.locator("h1")).last
+    await check_facebook_page(page)
+    if await dialog.count():
+        await page.keyboard.press("Escape")
+        try:
+            await dialog.wait_for(state="hidden", timeout=2000)
+        except PlaywrightTimeoutError:
+            await check_facebook_page(page)
+            await page.goto(feed, wait_until="domcontentloaded")
+    elif page.url != feed:
+        await page.go_back(wait_until="domcontentloaded")
+    await check_facebook_page(page)
+    if page.url != feed:
+        await page.goto(feed, wait_until="domcontentloaded")
+        await check_facebook_page(page)
+    await page.evaluate(_FEED_SCROLL, candidate["return_offset"])
+
+
 class FacebookMarketplaceCollector:
     """Collect Pattaya listings with publication ages in seconds, minutes or hours."""
 
@@ -246,16 +335,54 @@ class FacebookMarketplaceCollector:
         self._outcomes: Counter[str] = Counter()
         self._timezone = ZoneInfo("Asia/Bangkok")
 
+    @property
+    def pause_path(self) -> Path:
+        state = Path(self._settings.facebook_storage_state)
+        return state.with_name(state.name + ".paused")
+
     async def fetch(
         self,
         known_external_ids: set[str] | None = None,
         *,
+        export: Callable[[list[RawAdvertisement]], None] | None = None,
         check_known: Callable[[BrowserContext, set[str]], Awaitable[None]] | None = None,
     ) -> list[RawAdvertisement]:
-        async with self.browser_context() as context:
-            return await self._fetch_from_context(
-                context, known_external_ids or set(), check_known=check_known
-            )
+        state = Path(self._settings.facebook_storage_state)
+        directory = state.with_name(state.name + ".progress")
+        with profile_lock(directory), closing(sqlite3.connect(directory / "history.sqlite3")) as db:
+            if self.pause_path.exists():
+                raise FacebookRestrictionError(
+                    "Collection paused. Review the account and run facebook-scraper login."
+                )
+            db.execute("CREATE TABLE IF NOT EXISTS listings (id TEXT PRIMARY KEY, pending TEXT)")
+            known = set(known_external_ids or ())
+            known.update(row[0] for row in db.execute("SELECT id FROM listings"))
+
+            async def save_listing(raw: RawAdvertisement) -> None:
+                with db:
+                    db.execute("INSERT INTO listings VALUES (?, ?)",
+                               (raw.external_id, raw.model_dump_json()))
+
+            try:
+                async with self.browser_context() as context:
+                    await self._fetch_from_context(
+                        context, known, check_known=check_known, on_listing=save_listing,
+                    )
+            except (FacebookRestrictionError, FacebookSessionExpiredError):
+                self.pause_path.touch(mode=0o600)
+                raise
+            rows = [
+                RawAdvertisement.model_validate_json(payload)
+                for payload, in db.execute(
+                    "SELECT pending FROM listings WHERE pending IS NOT NULL ORDER BY rowid"
+                )
+            ]
+            if export:
+                export(rows)
+            # Keep only IDs once the batch has been delivered.
+            with db:
+                db.execute("UPDATE listings SET pending = NULL WHERE pending IS NOT NULL")
+            return rows
 
     @asynccontextmanager
     async def browser_context(
@@ -316,20 +443,20 @@ class FacebookMarketplaceCollector:
         context: BrowserContext,
         known_external_ids: set[str],
         *,
+        on_listing: Callable[[RawAdvertisement], Awaitable[None]] | None = None,
         check_known: Callable[[BrowserContext, set[str]], Awaitable[None]] | None = None,
     ) -> list[RawAdvertisement]:
         self.run_id = uuid.uuid4().hex
         self._outcomes.clear()
         attempted = 0
         completed = False
-        feed_page = await context.new_page()
-        detail_page: Page | None = None
+        page = await context.new_page()
         candidates: dict[str, dict[str, Any]] = {}
         visited_sellers: set[str] = set()
         browsing_visits = 0
         try:
             for listing_type, category in FACEBOOK_CATEGORIES.items():
-                for candidate in await self._search_category(feed_page, category):
+                for candidate in await self._search_category(page, category):
                     existing = candidates.get(candidate["id"])
                     if existing:
                         existing["feed_kinds"].add(listing_type)
@@ -337,8 +464,6 @@ class FacebookMarketplaceCollector:
                         candidate["feed_kinds"] = {listing_type}
                         candidates[candidate["id"]] = candidate
 
-            # The feed is no longer needed; stop its scripts/media during detail collection.
-            await close_browser_resource(feed_page.close(), "facebook feed_page")
             self.seen_external_ids = set(candidates) & known_external_ids
             new_candidates = [
                 candidate for item_id, candidate in candidates.items()
@@ -359,12 +484,14 @@ class FacebookMarketplaceCollector:
                         index,
                         len(new_candidates),
                     )
-                if detail_page is None:
-                    detail_page = await context.new_page()
+                if page is None:
+                    page = await context.new_page()
                 attempted += 1
                 read_errors = self._outcomes["read_error"]
-                advertisement = await self._fetch_detail(detail_page, candidate)
+                advertisement = await self._fetch_detail(page, candidate)
                 if advertisement is not None:
+                    if on_listing:
+                        await on_listing(advertisement)
                     advertisements.append(advertisement)
                     if (candidate.get("additional_visit")
                             and self._settings.facebook_photo_browsing_enabled
@@ -372,9 +499,17 @@ class FacebookMarketplaceCollector:
                             and random.random() < 0.5):
                         browsing_visits += 1
                         await browse_listing_photos(
-                            detail_page, check_facebook_page,
+                            page, check_facebook_page,
                             max_steps=self._settings.facebook_photo_browsing_max_steps,
                         )
+                    if "return_offset" in candidate:
+                        try:
+                            await _return_to_feed(page, candidate)
+                        except PlaywrightError:
+                            logger.warning("Could not restore Facebook feed after %s", candidate["id"])
+                            await close_browser_resource(page.close(), "facebook failed return")
+                            page = None
+                            continue
                     seller_url = (advertisement.raw_data or {}).get("seller_profile_url")
                     if (self._settings.facebook_seller_listings_enabled and seller_url
                             and seller_url not in visited_sellers
@@ -385,7 +520,7 @@ class FacebookMarketplaceCollector:
                             and self._settings.facebook_seller_browsing_enabled
                         )
                         seller_items = await self._collect_seller_candidates(
-                            detail_page, seller_url, browse=browse_seller,
+                            page, seller_url, browse=browse_seller,
                         )
                         discovered = []
                         for item in seller_items:
@@ -414,8 +549,8 @@ class FacebookMarketplaceCollector:
                 if self._outcomes["read_error"] > read_errors:
                     # A timed-out navigation can still be running. Reusing this
                     # tab makes subsequent goto calls interrupt one another.
-                    await close_browser_resource(detail_page.close(), "facebook failed detail")
-                    detail_page = None
+                    await close_browser_resource(page.close(), "facebook failed detail")
+                    page = None
             if check_known and self.seen_external_ids:
                 await check_known(context, self.seen_external_ids)
             completed = True
@@ -428,12 +563,8 @@ class FacebookMarketplaceCollector:
                 len(set(candidates) & known_external_ids), attempted,
                 json.dumps(dict(self._outcomes), sort_keys=True),
             )
-            try:
-                if not feed_page.is_closed():
-                    await close_browser_resource(feed_page.close(), "facebook feed_page")
-            finally:
-                if detail_page is not None:
-                    await close_browser_resource(detail_page.close(), "facebook detail_page")
+            if page is not None:
+                await close_browser_resource(page.close(), "facebook collection page")
 
     async def _search_category(self, page: Page, category: str):
         initial = await self._collect_candidates(page, category)
@@ -565,10 +696,11 @@ class FacebookMarketplaceCollector:
                 await check_facebook_page(page)
             await capture.embedded()
             unchanged = 0
-            previous_progress = (0, 0)
+            previous_progress = None
+            feed_url = page.url
             scroll_limit = (min(self._settings.facebook_max_scrolls, random.randint(2, 4))
                             if browse else self._settings.facebook_max_scrolls)
-            for _ in range(scroll_limit):
+            for step in range(scroll_limit + 1):
                 await check_facebook_page(page)
                 await capture.drain()
                 for item in capture.candidates.values():
@@ -592,13 +724,18 @@ class FacebookMarketplaceCollector:
                             "url": f"https://www.facebook.com/marketplace/item/{item_id}/",
                             "feed_label": row["label"],
                         })
-                progress = (len(candidates), capture.batches)
+                offset, height = await page.evaluate(_FEED_SCROLL)
+                for item in candidates.values():
+                    if "feed_url" not in item:
+                        item.update(feed_url=feed_url, scroll_limit=scroll_limit, feed_offset=offset)
+                progress = (len(candidates), capture.batches, offset, height)
                 unchanged = unchanged + 1 if progress == previous_progress else 0
                 previous_progress = progress
-                if len(candidates) >= limit or capture.finished or unchanged >= 2:
+                if (len(candidates) >= limit or capture.finished
+                        or unchanged >= 2 or step == scroll_limit):
                     break
-                await page.mouse.wheel(0, random.randint(350, 900) if browse else 4000)
-                await page.wait_for_timeout(random.randint(500, 1200) if browse else 1000)
+                await page.evaluate(_FEED_SCROLL, "next")
+                await page.wait_for_timeout(750)
             logger.info("Facebook feed run=%s candidates=%d json=%d", self.run_id,
                         len(candidates), len(capture.candidates))
             return list(candidates.values())[:limit]
@@ -613,15 +750,21 @@ class FacebookMarketplaceCollector:
                 self._settings.facebook_page_timeout_seconds,
                 10,
             ) * 1000
-            await page.goto(
-                candidate["url"],
-                wait_until="commit",
-                timeout=navigation_timeout,
-            )
-            await page.wait_for_timeout(1200)
-            body = await check_facebook_page(page)
-            title_locator = page.locator('[role="main"] h1, [role="dialog"] h1').last
-            title = (await title_locator.inner_text(timeout=15000)).strip()
+            root = None
+            if "feed_url" in candidate:
+                root = await _open_from_feed(page, candidate, navigation_timeout)
+                title = (await root.locator("h1").first.inner_text(timeout=5000)).strip()
+                more = root.get_by_text(re.compile(r"^(See more|Ещё|ดูเพิ่มเติม)$"))
+                if await more.count() == 1 and await more.is_visible():
+                    await more.click(timeout=3000)
+                    await check_facebook_page(page)
+                body = await root.inner_text(timeout=5000)
+            else:
+                await page.goto(candidate["url"], wait_until="commit", timeout=navigation_timeout)
+                await page.wait_for_timeout(1200)
+                body = await check_facebook_page(page)
+                title_locator = page.locator('[role="main"] h1, [role="dialog"] h1').last
+                title = (await title_locator.inner_text(timeout=15000)).strip()
             detail = parse_detail_text(body, title)
             # The heading can render before the publication metadata.
             for _ in range(2):
@@ -629,6 +772,8 @@ class FacebookMarketplaceCollector:
                     break
                 await page.wait_for_timeout(1500)
                 body = await check_facebook_page(page)
+                if root is not None:
+                    body = await root.inner_text(timeout=5000)
                 detail = parse_detail_text(body, title)
         except PlaywrightError as error:
             # Navigation or heading timeouts can conceal a challenge page.

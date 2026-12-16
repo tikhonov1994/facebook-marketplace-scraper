@@ -1,6 +1,6 @@
 import json
 import stat
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -12,14 +12,19 @@ from facebook_marketplace_scraper.photos import browser_photos
 async def test_export_json_and_skip_known_ids(tmp_path, monkeypatch):
     known = tmp_path / "known.json"
     known.write_text('["123"]')
-    fetch = AsyncMock(return_value=[RawAdvertisement(
+    rows = [RawAdvertisement(
         source="facebook_marketplace", external_id="456", text="Квартира ฿10000",
         raw_data={"photo_urls": ["https://example.invalid/photo.jpg"]},
-    )])
+    )]
+
+    async def fetch(self, *, known_external_ids, export):
+        assert known_external_ids == {"123"}
+        export(rows)
+        return rows
+
     monkeypatch.setattr(cli.FacebookMarketplaceCollector, "fetch", fetch)
     destination = tmp_path / "output" / "listings.json"
     assert await cli.collect(destination, known) == 1
-    fetch.assert_awaited_once_with(known_external_ids={"123"})
     result = json.loads(destination.read_text())
     assert result[0]["external_id"] == "456"
     assert result[0]["text"] == "Квартира ฿10000"
@@ -69,3 +74,87 @@ async def test_unreadable_gallery_is_incomplete():
     page = AsyncMock()
     page.evaluate.side_effect = RuntimeError("gone")
     assert await browser_photos(page) == {"photo_urls": [], "photos_complete": False}
+
+
+@pytest.mark.parametrize("reason", ["restriction", "login"])
+async def test_pause_survives_restart_until_verified_login(tmp_path, monkeypatch, reason):
+    from contextlib import asynccontextmanager
+    from unittest.mock import MagicMock
+
+    from facebook_marketplace_scraper import collector, login
+
+    settings = cli.Settings(facebook_storage_state=str(tmp_path / "state.json"))
+    monkeypatch.setattr(login, "get_settings", lambda: settings)
+    monkeypatch.setattr("builtins.input", lambda _: "")
+    page = MagicMock(url="https://www.facebook.com/marketplace/")
+    page.goto = AsyncMock()
+    page.locator.return_value.inner_text = AsyncMock(return_value="Marketplace")
+    page.locator.return_value.count = AsyncMock(return_value=0)
+    context = AsyncMock()
+    context.new_page.return_value = page
+    opened = []
+
+    @asynccontextmanager
+    async def browser(self, **kwargs):
+        opened.append(kwargs)
+        yield context
+
+    cls = cli.FacebookMarketplaceCollector
+    monkeypatch.setattr(cls, "browser_context", browser)
+    error = (collector.FacebookRestrictionError if reason == "restriction"
+             else collector.FacebookSessionExpiredError)
+    fetch = AsyncMock(side_effect=error("stop"))
+    monkeypatch.setattr(cls, "_fetch_from_context", fetch)
+    with pytest.raises(error):
+        await cls(settings).fetch()
+    with pytest.raises(collector.FacebookRestrictionError, match="paused"):
+        await cls(settings).fetch()
+    assert len(opened) == 1
+    context.cookies.return_value = []
+    with pytest.raises(RuntimeError, match="not confirmed"):
+        await login.main()
+    assert cls(settings).pause_path.exists()
+    context.cookies.return_value = [{"name": "c_user", "value": "123"}]
+    await login.main()
+    fetch.side_effect = None
+    fetch.return_value = []
+    assert await cls(settings).fetch() == []
+
+
+async def test_resume_after_interrupt_and_failed_export(tmp_path, monkeypatch):
+    from contextlib import asynccontextmanager
+
+    settings = cli.Settings(_env_file=None, facebook_storage_state=str(tmp_path / "state.json"))
+    monkeypatch.setattr(cli, "Settings", lambda: settings)
+    cls = cli.FacebookMarketplaceCollector
+    opened = []
+
+    @asynccontextmanager
+    async def browser(self):
+        yield None
+
+    async def run(self, context, known, *, on_listing, check_known):
+        for identifier in ["1", "2"]:
+            if identifier not in known:
+                opened.append(identifier)
+                await on_listing(RawAdvertisement(
+                    source=self.name, external_id=identifier, text="Condo",
+                ))
+                if identifier == "1":
+                    raise ConnectionError("stopped")
+
+    monkeypatch.setattr(cls, "browser_context", browser)
+    monkeypatch.setattr(cls, "_fetch_from_context", run)
+    output = tmp_path / "listings.json"
+    with pytest.raises(ConnectionError):
+        await cli.collect(output)
+    assert not output.exists()
+    with monkeypatch.context() as patch:
+        patch.setattr(cli.os, "link", Mock(side_effect=OSError("disk error")))
+        with pytest.raises(OSError):
+            await cli.collect(output)
+    assert not output.exists()
+    assert await cli.collect(output) == 2
+    assert [row["external_id"] for row in json.loads(output.read_text())] == ["1", "2"]
+    assert await cli.collect(tmp_path / "next.json") == 0
+    assert opened == ["1", "2"]

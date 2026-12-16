@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from facebook_marketplace_scraper.collector import FacebookMarketplaceCollector, check_facebook_page
 from facebook_marketplace_scraper.config import get_settings
@@ -30,6 +31,15 @@ async def main() -> None:
         print("Log in to Facebook in the opened browser, then return here.")
         await asyncio.to_thread(input, "Press Enter after Marketplace is visible: ")
         await check_facebook_page(page)
+        url = urlsplit(page.url)
+        if url.hostname not in {"www.facebook.com", "facebook.com", "m.facebook.com"} or (
+            not url.path.startswith("/marketplace/") and url.path != "/marketplace"
+        ):
+            raise RuntimeError("Open Facebook Marketplace before confirming login.")
+        cookies = await context.cookies("https://www.facebook.com/")
+        if not any(cookie["name"] == "c_user" and cookie["value"] for cookie in cookies):
+            raise RuntimeError("Facebook login was not confirmed.")
+    collector.pause_path.unlink(missing_ok=True)
     print(f"Facebook session saved to {state_path}")
 
 

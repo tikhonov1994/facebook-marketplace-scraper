@@ -79,9 +79,8 @@ async def test_seller_discovery_uses_shared_deduplication_and_due_checks(
     browse = AsyncMock()
     monkeypatch.setattr(facebook, "browse_listing_photos", browse)
     monkeypatch.setattr(facebook.random, "random", lambda: 0.0)
-    feed = MagicMock(close=AsyncMock(), is_closed=lambda: True)
-    detail = MagicMock(close=AsyncMock())
-    context = SimpleNamespace(new_page=AsyncMock(side_effect=[feed, detail]))
+    feed = MagicMock(close=AsyncMock())
+    context = SimpleNamespace(new_page=AsyncMock(return_value=feed))
     monkeypatch.setattr(collector, "_search_category", AsyncMock(side_effect=[
         [{"id": "1"}, {"id": "9"}], [{"id": "1"}],
     ]))
@@ -214,9 +213,8 @@ async def test_disabled_expansions_do_not_visit_extra_pages(monkeypatch):
     monkeypatch.setattr(collector, "_collect_candidates", search)
     assert len(await collector._search_category(AsyncMock(), "propertyrentals")) == 1
     search.assert_awaited_once()
-    feed = MagicMock(close=AsyncMock(), is_closed=lambda: True)
-    detail = MagicMock(close=AsyncMock())
-    context = SimpleNamespace(new_page=AsyncMock(side_effect=[feed, detail]))
+    feed = MagicMock(close=AsyncMock())
+    context = SimpleNamespace(new_page=AsyncMock(return_value=feed))
     monkeypatch.setattr(collector, "_search_category", AsyncMock(return_value=[{"id": "1"}]))
     monkeypatch.setattr(collector, "_fetch_detail", AsyncMock(return_value=SimpleNamespace(raw_data={
         "seller_profile_url": "https://www.facebook.com/marketplace/profile/10/",
@@ -235,9 +233,8 @@ async def test_additional_seller_preview_reuses_queue_and_limits(monkeypatch, en
         _env_file=None, facebook_detail_limit=3, facebook_photo_browsing_enabled=False,
         facebook_seller_browsing_enabled=enabled, facebook_seller_browsing_max_cards=2,
     ))
-    feed = MagicMock(close=AsyncMock(), is_closed=lambda: True)
-    detail = MagicMock(close=AsyncMock())
-    context = SimpleNamespace(new_page=AsyncMock(side_effect=[feed, detail]))
+    feed = MagicMock(close=AsyncMock())
+    context = SimpleNamespace(new_page=AsyncMock(return_value=feed))
     monkeypatch.setattr(collector, "_search_category", AsyncMock(side_effect=[
         [{"id": "1", "additional_visit": True}], [],
     ]))
@@ -258,6 +255,73 @@ async def test_additional_seller_preview_reuses_queue_and_limits(monkeypatch, en
         ["1", "3", "4"] if enabled else ["1", "2", "3"]
     )
     seller.assert_awaited_once_with(
-        detail, "https://www.facebook.com/marketplace/profile/10/", browse=enabled,
+        feed, "https://www.facebook.com/marketplace/profile/10/", browse=enabled,
     )
     check.assert_awaited_once_with(context, {"9"})
+
+
+async def test_feed_scroll_modal_and_back_navigation(offline_page):
+    page = offline_page
+    html = """
+    <div>Within 10 km</div><main role="main"><h1>Feed</h1>
+    <a href="/marketplace/item/10/?category_feed=1" aria-label="Pattaya"
+       onclick="event.preventDefault(); document.querySelector('dialog').showModal()">Open</a>
+    <div style="height:5000px"></div>
+    <dialog role="dialog"><h1>Condo</h1><div>Listed today</div><div>Description</div>
+    <button onclick="this.outerHTML='<div>Full details</div>'">See more</button></dialog></main>
+    <script>onscroll=()=>{
+        if (scrollY >= 2200 && !document.getElementById('later'))
+          document.querySelector('main').insertAdjacentHTML('beforeend',
+            '<a id="later" href="/marketplace/item/11/?category_feed=1">Pattaya condo</a>');
+    }</script>"""
+
+    async def respond(route):
+        if "/marketplace/item/" in route.request.url:
+            assert "/item/11/" in route.request.url
+            await route.fulfill(content_type="text/html", body="""
+                <main role="main"><h1>Second</h1><div>Listed today</div>
+                <div>Description</div><div>Another condo</div></main>""")
+        else:
+            await route.fulfill(content_type="text/html", body=html)
+
+    await page.context.route("**/*", respond)
+    collector = FacebookMarketplaceCollector(Settings(
+        _env_file=None, facebook_max_scrolls=6, facebook_price_split_enabled=False,
+        facebook_seller_listings_enabled=False,
+    ))
+    saved = []
+
+    async def save(row):
+        saved.append(row.external_id)
+
+    returned = []
+    page.context.on("page", lambda tab: tab.on("close", lambda _: returned.append(tab.url)))
+    rows = await collector._fetch_from_context(page.context, set(), on_listing=save)
+    assert saved == ["10", "11"]
+    assert [row.text for row in rows] == ["Condo\n\nFull details", "Second\n\nAnother condo"]
+    assert rows[0].raw_data["feed_kinds"] == ["rent", "sale"]
+    assert len(returned) == 1
+    assert "/propertyrentals/" in returned[0]
+
+
+async def test_structured_card_waits_for_rendered_link(offline_page):
+    html = """<div>Within 10 km</div><main role="main"><h1>Feed</h1>
+    <div style="height:5000px"></div>
+    <dialog role="dialog"><h1>Late card</h1><div>Listed today</div></dialog></main>
+    <script type="application/json">PAYLOAD</script>
+    <script>onscroll=()=>{
+        if (scrollY > 800 && !document.querySelector('a')) {
+            const a = document.createElement('a');
+            a.href = '/marketplace/item/42/';
+            a.textContent = 'Pattaya';
+            a.onclick = e => {e.preventDefault(); document.querySelector('dialog').showModal()};
+            document.body.appendChild(a);
+        }
+    }</script>""".replace("PAYLOAD", json.dumps(batch(listing("42"), more=False)))
+    await offline_page.route("**/*", lambda route: route.fulfill(content_type="text/html", body=html))
+    collector = FacebookMarketplaceCollector(Settings(_env_file=None, facebook_max_scrolls=4))
+    candidate, = await collector._collect_candidates(offline_page, "propertyrentals")
+    candidate["feed_kinds"] = {"rent"}
+    row = await collector._fetch_detail(offline_page, candidate)
+    assert row.external_id == "42"
+    assert row.title == "Late card"

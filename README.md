@@ -184,3 +184,20 @@ profile test, set `TEST_BROWSER_EXECUTABLE` to a Chromium executable. It interce
 requests locally and does not contact Facebook. Live Facebook compatibility is
 not verified by these tests; markup and access restrictions can change, and
 collection completeness is not guaranteed.
+
+## Reading collection logs
+
+Use the run ID in `Facebook collection summary` to correlate item and feed events.
+The `stages` counters track distinct IDs offered for processing (`discovered`),
+attempts (`open_attempted`), confirmed cards (`opened`), opening and reading
+errors (`open_failed`, `read_failed`), and newly committed SQLite rows (`saved`).
+Previously pending rows can appear in a JSON export without increasing `saved`.
+A failed opening still counts toward the detail limit and consumes that ID for
+the current run.
+
+The `failures` breakdown distinguishes missing or hidden links, covered controls,
+and failures while waiting for or reading a card. Feed returns have separate
+fallback, failure and recovery counters. When the feed is sampled again after a
+return, `feed_compared` counts comparisons and `feed_changed` counts changes in
+the set of visible IDs. The change event logs only the number removed and added
+alongside the run and item IDs.

@@ -6,12 +6,18 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from playwright.async_api import async_playwright
-
-from facebook_marketplace_scraper.collector import FacebookMarketplaceCollector, FacebookRestrictionError
-from facebook_marketplace_scraper.feed import FeedCapture, candidate_from_node, json_documents
+from facebook_marketplace_scraper.collector import (
+    FacebookMarketplaceCollector,
+    FacebookRestrictionError,
+)
 from facebook_marketplace_scraper.config import Settings
+from facebook_marketplace_scraper.feed import (
+    FeedCapture,
+    candidate_from_node,
+    json_documents,
+)
 from facebook_marketplace_scraper.profile import profile_lock
+from playwright.async_api import async_playwright
 
 
 def listing(identifier, amount=10000, city="Pattaya"):
@@ -304,6 +310,8 @@ async def test_feed_scroll_modal_and_back_navigation(offline_page):
     page.context.on("page", lambda tab: tab.on("close", lambda _: returned.append(tab.url)))
     rows = await collector._fetch_from_context(page.context, set(), on_listing=save)
     assert saved == ["10", "11"]
+    assert collector._stages["opened"] == collector._stages["open_attempted"] == 2
+    assert collector._stages["feed_compared"] >= 1
     assert [row.text for row in rows] == ["Condo\n\nFull details", "Second\n\nAnother condo"]
     assert rows[0].raw_data["feed_kinds"] == ["rent", "sale"]
     assert len(returned) == 1
@@ -436,4 +444,121 @@ async def test_blocked_card_never_clicks_overlay(offline_page):
     collector = FacebookMarketplaceCollector(Settings(_env_file=None))
     assert await collector._fetch_detail(page, {"id": "42", "feed_url": page.url}) is None
     assert not await page.evaluate("window.wrong")
-    assert collector._outcomes["read_error"] == 1
+    assert collector._outcomes["open_failed"] == 1
+    assert collector._failures == {"click.covered": 1}
+    assert not collector._stages["opened"]
+
+
+
+async def test_missing_and_hidden_links_have_distinct_outcomes(offline_page):
+    page = offline_page
+    await page.route("**/*", lambda route: route.fulfill(content_type="text/html", body="""
+        <a hidden href="/marketplace/item/42/">Hidden</a>
+        <a href="/marketplace/item/421/">Other</a>"""))
+    await page.goto("https://www.facebook.com/marketplace/")
+    collector = FacebookMarketplaceCollector(Settings(_env_file=None))
+    for identifier in ("42", "43"):
+        assert await collector._fetch_detail(page, {"id": identifier, "feed_url": page.url}) is None
+    assert collector._failures == {"find_link.link_missing": 1, "find_link.link_hidden": 1}
+    assert collector._stages == {"open_attempted": 2, "open_failed": 2}
+
+
+async def test_failure_after_open_is_read_failure(monkeypatch, caplog):
+    from facebook_marketplace_scraper import collector as facebook
+    from playwright.async_api import Error
+
+    collector = FacebookMarketplaceCollector(Settings(_env_file=None))
+    page = MagicMock(url="feed")
+    root = MagicMock()
+    root.locator.return_value.first.inner_text = AsyncMock(side_effect=Error("private text"))
+    monkeypatch.setattr(facebook, "_open_from_feed", AsyncMock(return_value=root))
+    monkeypatch.setattr(facebook, "check_facebook_page", AsyncMock())
+    assert await collector._fetch_detail(page, {"id": "1", "feed_url": "feed"}) is None
+    assert collector._stages == {"open_attempted": 1, "opened": 1, "read_failed": 1}
+    assert collector._outcomes == {"read_failed": 1}
+    assert "private text" not in caplog.text
+
+
+async def test_open_failure_still_consumes_limit_and_skips_duplicates(monkeypatch, caplog):
+    from facebook_marketplace_scraper import collector as facebook
+
+    collector = FacebookMarketplaceCollector(Settings(_env_file=None, facebook_detail_limit=2))
+    page = MagicMock(url="feed", close=AsyncMock())
+    context = SimpleNamespace(new_page=AsyncMock(return_value=page))
+    first = {"id": "1", "feed_url": "different"}
+    second = {"id": "2", "feed_url": "different"}
+    monkeypatch.setattr(collector, "_search_category", stream(
+        [first, first], [first, second, {"id": "3"}],
+    ))
+    monkeypatch.setattr(facebook, "check_facebook_page", AsyncMock())
+    with caplog.at_level("INFO"):
+        assert await collector._fetch_from_context(context, set()) == []
+    assert collector._stages == {
+        "discovered": 3, "open_attempted": 2, "open_failed": 2,
+        "opened": 0, "read_failed": 0, "saved": 0,
+    }
+    assert collector._failures == {"find_link.feed_url_changed": 2}
+    assert '"opened": 0' in caplog.text
+    assert '"saved": 0' in caplog.text
+
+
+async def test_saved_counts_new_sqlite_rows_only(monkeypatch, tmp_path):
+    from contextlib import asynccontextmanager
+
+    from facebook_marketplace_scraper.models import RawAdvertisement
+
+    collector = FacebookMarketplaceCollector(Settings(
+        _env_file=None, facebook_start_hour=0, facebook_end_hour=24,
+        facebook_storage_state=str(tmp_path / "state.json"),
+    ))
+
+    @asynccontextmanager
+    async def browser():
+        yield SimpleNamespace(new_page=AsyncMock(return_value=MagicMock(close=AsyncMock())))
+
+    monkeypatch.setattr(collector, "browser_context", browser)
+    monkeypatch.setattr(collector, "_search_category", stream([{"id": "1"}], [], [{"id": "1"}], []))
+    row = RawAdvertisement(source=collector.name, external_id="1", text="Condo", raw_data={})
+    monkeypatch.setattr(collector, "_fetch_detail", AsyncMock(return_value=row))
+    assert len(await collector.fetch()) == 1
+    assert collector._stages["saved"] == 1
+    assert await collector.fetch() == []
+    assert collector._stages["saved"] == 0
+
+
+
+async def test_feed_replacement_after_return(offline_page, caplog):
+    html = """<div>Within 10 km</div>
+        <a href="/marketplace/item/41/?category_feed=1">Pattaya</a>"""
+    await offline_page.route("**/*", lambda route: route.fulfill(content_type="text/html", body=html))
+    collector = FacebookMarketplaceCollector(Settings(_env_file=None, facebook_max_scrolls=1))
+
+    async def visit(candidate):
+        if candidate["id"] == "41":
+            candidate["return_offset"] = 0
+            await offline_page.locator("a").evaluate(
+                "a => a.href = '/marketplace/item/42/?category_feed=1'"
+            )
+
+    with caplog.at_level("INFO"):
+        await collector._collect_candidates(offline_page, "propertyrentals", visit=visit)
+    assert collector._stages["feed_changed"] == 1
+    assert "item=41 removed=1 added=1" in caplog.text
+
+
+async def test_failed_return_is_separate_from_read_failure(monkeypatch):
+    from facebook_marketplace_scraper import collector as facebook
+    from playwright.async_api import Error
+
+    collector = FacebookMarketplaceCollector(Settings(_env_file=None))
+    page = MagicMock(close=AsyncMock(), goto=AsyncMock(), evaluate=AsyncMock())
+    context = SimpleNamespace(new_page=AsyncMock(return_value=page))
+    monkeypatch.setattr(collector, "_search_category", stream(
+        [{"id": "1", "return_offset": 0, "feed_url": "feed"}], [],
+    ))
+    monkeypatch.setattr(collector, "_fetch_detail", AsyncMock(return_value=None))
+    monkeypatch.setattr(facebook, "_return_to_feed", AsyncMock(side_effect=Error("return")))
+    monkeypatch.setattr(facebook, "check_facebook_page", AsyncMock())
+    await collector._fetch_from_context(context, set())
+    assert collector._stages["return_failed"] == collector._stages["return_recovered"] == 1
+    assert collector._stages["read_failed"] == 0

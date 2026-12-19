@@ -266,23 +266,32 @@ _FEED_SCROLL = """target => {
 _CLICK_POINT = """(element, center) => {
     if (center) element.scrollIntoView({block: 'center', inline: 'nearest', behavior: 'instant'});
     const box = element.getBoundingClientRect();
+    let reason = 'outside_viewport_or_too_small';
     for (const rect of element.getClientRects()) {
         const left = Math.max(0, rect.left), right = Math.min(innerWidth, rect.right);
         const top = Math.max(0, rect.top), bottom = Math.min(innerHeight, rect.bottom);
         if (right - left < 2 || bottom - top < 2) continue;
+        reason = 'covered';
         for (const fy of [0.5, 0.25, 0.75, 0.1, 0.9]) {
             for (const fx of [0.5, 0.25, 0.75, 0.1, 0.9]) {
                 const x = left + (right - left) * fx, y = top + (bottom - top) * fy;
                 const hit = document.elementFromPoint(x, y);
                 if (!hit || !element.contains(hit)) continue;
                 const control = hit.closest('a, button, input, select, textarea, [role="button"]');
-                if (control && control !== element && element.contains(control)) continue;
+                if (control && control !== element && element.contains(control)) {
+                    reason = 'nested_control';
+                    continue;
+                }
                 return {x: x - box.left - element.clientLeft, y: y - box.top - element.clientTop};
             }
         }
     }
-    return null;
+    return {reason};
 }"""
+
+
+class _ListingFailure(PlaywrightError):
+    """A bounded diagnostic code, safe to aggregate without page content."""
 
 
 async def click_visible_control(
@@ -292,22 +301,26 @@ async def click_visible_control(
     deadline = asyncio.get_running_loop().time() + timeout / 1000
     for attempt in range(5):
         await check_facebook_page(page)
+        reason = "control_disappeared"
         for control in await locator.all():
             remaining = int((deadline - asyncio.get_running_loop().time()) * 1000)
             if remaining <= 0:
-                raise PlaywrightTimeoutError("Timed out locating an exposed control")
+                raise _ListingFailure("control_timeout")
             if item_path:
                 href = urlsplit(await control.evaluate("a => a.href", timeout=remaining))
                 if (href.hostname not in {"www.facebook.com", "facebook.com", "m.facebook.com"}
                         or href.scheme != "https" or href.path.rstrip("/") != item_path):
+                    reason = "link_changed"
                     continue
             point = await control.evaluate(_CLICK_POINT, attempt == 1, timeout=remaining)
-            if point is not None:
-                await control.click(position=point, timeout=remaining)
-                return
+            if "reason" in point:
+                reason = point["reason"]
+                continue
+            await control.click(position=point, timeout=remaining)
+            return
         if attempt < 4:
             await page.wait_for_timeout(250)
-    raise PlaywrightTimeoutError("Control is covered or no longer visible")
+    raise _ListingFailure(reason)
 
 
 _MORE = re.compile(r"^(?:See more|Ещё|Еще|Показать ещё|Показать еще|ดูเพิ่มเติม)$", re.IGNORECASE)
@@ -340,7 +353,7 @@ async def _read_listing_body(page: Page, root: Locator, title: str) -> str:
 async def _open_from_feed(page: Page, candidate: dict, timeout: int) -> Locator:
     feed = candidate["feed_url"]
     if page.url != feed:
-        raise PlaywrightError("Feed changed before opening listing")
+        raise _ListingFailure("feed_url_changed")
     await check_facebook_page(page)
     item = candidate["id"]
     path = f"/marketplace/item/{item}"
@@ -348,10 +361,22 @@ async def _open_from_feed(page: Page, candidate: dict, timeout: int) -> Locator:
         f'a[href*="{path}/"]:visible, a[href$="{path}"]:visible, a[href*="{path}?"]:visible'
     )
     if not await link.count():
-        raise PlaywrightError("Listing left the current feed")
+        # Inspect only on failure. A later DOM sample cannot prove why a tile vanished.
+        reason = await page.locator('a[href*="/marketplace/item/"]').evaluate_all(
+            r"""(links, path) => {
+                const matches = links.filter(a => a.pathname.replace(/\/$/, '') === path);
+                if (!matches.length) return 'link_missing';
+                return matches.some(a => a.getClientRects().length &&
+                    getComputedStyle(a).visibility !== 'hidden')
+                    ? 'link_visible_on_recheck' : 'link_hidden';
+            }""", path,
+        )
+        raise _ListingFailure(reason)
     candidate["return_offset"] = (await page.evaluate(_FEED_SCROLL))[0]
     feed_heading = await page.locator('[role="main"] h1:visible').all_inner_texts()
+    candidate["open_stage"] = "click"
     await click_visible_control(page, link, timeout=timeout, item_path=path)
+    candidate["open_stage"] = "wait_for_card"
     await check_facebook_page(page)
     # A modal may leave the feed URL unchanged. Never read the feed's own heading.
     await page.wait_for_function(
@@ -381,12 +406,14 @@ async def _return_to_feed(page: Page, candidate: dict) -> None:
         try:
             await dialog.wait_for(state="hidden", timeout=2000)
         except PlaywrightTimeoutError:
+            candidate["return_fallback"] = "dialog_timeout"
             await check_facebook_page(page)
             await page.goto(feed, wait_until="domcontentloaded")
     elif page.url != feed:
         await page.go_back(wait_until="domcontentloaded")
     await check_facebook_page(page)
     if page.url != feed:
+        candidate["return_fallback"] = "feed_url_changed"
         await page.goto(feed, wait_until="domcontentloaded")
         await check_facebook_page(page)
     await page.evaluate(_FEED_SCROLL, candidate["return_offset"])
@@ -402,6 +429,8 @@ class FacebookMarketplaceCollector:
         self.seen_external_ids: set[str] = set()
         self.run_id = uuid.uuid4().hex
         self._outcomes: Counter[str] = Counter()
+        self._stages: Counter[str] = Counter()
+        self._failures: Counter[str] = Counter()
         self._timezone = ZoneInfo("Asia/Bangkok")
 
     @property
@@ -434,6 +463,7 @@ class FacebookMarketplaceCollector:
                 with db:
                     db.execute("INSERT INTO listings VALUES (?, ?)",
                                (raw.external_id, raw.model_dump_json()))
+                self._stages["saved"] += 1
 
             collected = []
             try:
@@ -531,6 +561,10 @@ class FacebookMarketplaceCollector:
     ) -> list[RawAdvertisement]:
         self.run_id = uuid.uuid4().hex
         self._outcomes.clear()
+        self._stages.clear()
+        self._stages.update(discovered=0, open_attempted=0, opened=0, open_failed=0,
+                            read_failed=0, saved=0)
+        self._failures.clear()
         self.seen_external_ids = set()
         completed = False
         page = await context.new_page()
@@ -544,6 +578,8 @@ class FacebookMarketplaceCollector:
         async def visit(candidate):
             nonlocal browsing_visits
             identifier = candidate["id"]
+            if identifier not in kinds:
+                self._stages["discovered"] += 1
             categories = kinds.setdefault(identifier, set())
             if listing_type:
                 categories.add(listing_type)
@@ -552,6 +588,7 @@ class FacebookMarketplaceCollector:
                 return
             if identifier in attempted or len(attempted) >= self._settings.facebook_detail_limit:
                 return
+            # A failed open still uses one attempt and is never retried in this run.
             attempted.add(identifier)
             candidate["feed_kinds"] = categories
             if len(attempted) == 1 or len(attempted) % 10 == 0:
@@ -580,12 +617,19 @@ class FacebookMarketplaceCollector:
             if "return_offset" in candidate:
                 try:
                     await _return_to_feed(page, candidate)
-                except PlaywrightError:
+                    if fallback := candidate.get("return_fallback"):
+                        self._stages["return_fallback"] += 1
+                        logger.info("Facebook feed reloaded run=%s item=%s reason=%s",
+                                    self.run_id, identifier, fallback)
+                except PlaywrightError as error:
+                    self._stages["return_failed"] += 1
+                    logger.warning("Facebook return failed run=%s item=%s error=%s",
+                                   self.run_id, identifier, type(error).__name__)
                     await check_facebook_page(page)
-                    logger.warning("Restoring feed after failed return from %s", identifier)
                     await page.goto(candidate["feed_url"], wait_until="domcontentloaded")
                     await check_facebook_page(page)
                     await page.evaluate(_FEED_SCROLL, candidate["return_offset"])
+                    self._stages["return_recovered"] += 1
 
         try:
             for listing_type, category in FACEBOOK_CATEGORIES.items():
@@ -607,10 +651,12 @@ class FacebookMarketplaceCollector:
         finally:
             logger.info(
                 "Facebook collection summary run=%s completed=%s candidates=%d known=%d "
-                "attempted=%d outcomes=%s",
+                "attempted=%d outcomes=%s stages=%s failures=%s",
                 self.run_id, completed, len(kinds),
                 len(self.seen_external_ids), len(attempted),
                 json.dumps(dict(self._outcomes), sort_keys=True),
+                json.dumps(dict(self._stages), sort_keys=True),
+                json.dumps(dict(self._failures), sort_keys=True),
             )
             await close_browser_resource(page.close(), "facebook collection page")
 
@@ -754,6 +800,7 @@ class FacebookMarketplaceCollector:
             scroll_limit = (min(self._settings.facebook_max_scrolls, random.randint(2, 4))
                             if browse else self._settings.facebook_max_scrolls)
             rendered = set()
+            before_return = None
             selector = ('a[href*="/marketplace/item/"]:visible' if require_radius else
                         '[role="main"] a[href*="/marketplace/item/"]:visible')
             step = 0
@@ -770,12 +817,14 @@ class FacebookMarketplaceCollector:
                     }))"""
                 )
                 batch = {}
+                visible_ids = set()
                 for row in rows:
                     parsed = urlsplit(row["href"])
                     match = re.fullmatch(r"/marketplace/item/(\d+)/?", parsed.path)
                     if not match or parsed.hostname not in {"www.facebook.com", "facebook.com", "m.facebook.com"}:
                         continue
                     item_id = match[1]
+                    visible_ids.add(item_id)
                     if item_id in rendered:
                         continue
                     if item_id not in candidates:
@@ -789,6 +838,17 @@ class FacebookMarketplaceCollector:
                             "feed_label": row["label"],
                         }
                     batch[item_id] = candidates[item_id]
+                if before_return is not None:
+                    previous_item, previous_ids = before_return
+                    before_return = None
+                    self._stages["feed_compared"] += 1
+                    if previous_ids != visible_ids:
+                        self._stages["feed_changed"] += 1
+                        logger.info(
+                            "Facebook feed changed run=%s item=%s removed=%d added=%d",
+                            self.run_id, previous_item, len(previous_ids - visible_ids),
+                            len(visible_ids - previous_ids),
+                        )
                 if batch:
                     if browse and not rendered:
                         count = min(len(batch), self._settings.facebook_seller_browsing_max_cards)
@@ -801,6 +861,7 @@ class FacebookMarketplaceCollector:
                             await visit(current)
                         rendered.add(item["id"])
                         if "return_offset" in current:
+                            before_return = (item["id"], visible_ids)
                             break
                     if len(rendered) >= limit:
                         break
@@ -825,6 +886,9 @@ class FacebookMarketplaceCollector:
         page: Page,
         candidate: dict[str, Any],
     ) -> RawAdvertisement | None:
+        self._stages["open_attempted"] += 1
+        candidate["open_stage"] = "find_link" if "feed_url" in candidate else "navigate"
+        opened = False
         try:
             navigation_timeout = min(
                 self._settings.facebook_page_timeout_seconds,
@@ -833,6 +897,8 @@ class FacebookMarketplaceCollector:
             root = None
             if "feed_url" in candidate:
                 root = await _open_from_feed(page, candidate, navigation_timeout)
+                opened = True
+                self._stages["opened"] += 1
                 title = (await root.locator("h1").first.inner_text(timeout=5000)).strip()
                 body = await _read_listing_body(page, root, title)
             else:
@@ -841,6 +907,8 @@ class FacebookMarketplaceCollector:
                 body = await check_facebook_page(page)
                 title_locator = page.locator('[role="main"] h1, [role="dialog"] h1').last
                 title = (await title_locator.inner_text(timeout=15000)).strip()
+                opened = True
+                self._stages["opened"] += 1
             detail = parse_detail_text(body, title)
             # The heading can render before the publication metadata.
             for _ in range(2):
@@ -857,8 +925,14 @@ class FacebookMarketplaceCollector:
                 await check_facebook_page(page)
             except PlaywrightError:
                 pass
-            self._record_outcome(candidate, "read_error")
-            logger.warning("Unable to read Facebook item %s: %s", candidate["id"], error)
+            phase = "read" if opened else candidate["open_stage"]
+            failure = "read_failed" if opened else "open_failed"
+            reason = error.message if isinstance(error, _ListingFailure) else type(error).__name__
+            self._stages[failure] += 1
+            self._failures[f"{phase}.{reason}"] += 1
+            self._record_outcome(candidate, failure)
+            logger.warning("Facebook item failed run=%s item=%s phase=%s reason=%s",
+                           self.run_id, candidate["id"], phase, reason)
             return None
 
         published_label = detail["published_label"]

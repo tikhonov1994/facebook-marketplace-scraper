@@ -41,7 +41,8 @@ async def collect(output: Path, known_ids: Path | None = None) -> int:
     rows = await FacebookMarketplaceCollector(Settings()).fetch(
         known_external_ids=known, export=export,
     )
-    logging.getLogger(__name__).info("Saved %d listings to %s", len(rows), output)
+    if output.exists():
+        logging.getLogger(__name__).info("Saved %d listings to %s", len(rows), output)
     return len(rows)
 
 

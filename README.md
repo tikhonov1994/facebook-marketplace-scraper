@@ -4,6 +4,18 @@ An independent Python library and CLI for collecting Facebook Marketplace proper
 listings with Playwright. Includes manual login, a dedicated persistent browser
 profile, bounded discovery, and JSON export. Licensed under MIT.
 
+## Collection hours
+
+Automated collection runs from 07:00 inclusive to 22:00 exclusive in
+`Asia/Bangkok`. Set `FACEBOOK_START_HOUR=7` and `FACEBOOK_END_HOUR=22` in
+`.env` to change the hours. Use whole hours from 0 through 24 with start before end.
+
+Outside the window, `collect` exits successfully without opening the browser or
+creating a JSON file. At closing time an active run closes the browser and exports
+the rows saved so far. The next invocation reads the feed again and skips saved
+IDs. Schedule that invocation externally. Manual login remains available at any
+hour, and opening time never clears an account pause.
+
 ## Used in production
 
 This scraper powers Facebook Marketplace listing collection for

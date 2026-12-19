@@ -20,13 +20,21 @@ from playwright.async_api import BrowserContext, Locator, Page
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
-from facebook_marketplace_scraper.feed import FeedCapture
-from facebook_marketplace_scraper.config import Settings
-from facebook_marketplace_scraper.models import RawAdvertisement
-from facebook_marketplace_scraper.browser_lifecycle import close_browser_resource, managed_playwright
-from facebook_marketplace_scraper.photos import browser_photos
+from facebook_marketplace_scraper.browser_lifecycle import (
+    close_browser_resource,
+    managed_playwright,
+)
 from facebook_marketplace_scraper.browsing import browse_listing_photos
-from facebook_marketplace_scraper.profile import profile_lock, seed_profile
+from facebook_marketplace_scraper.config import Settings
+from facebook_marketplace_scraper.feed import FeedCapture
+from facebook_marketplace_scraper.models import RawAdvertisement
+from facebook_marketplace_scraper.photos import browser_photos
+from facebook_marketplace_scraper.profile import (
+    browser_profile_lock,
+    profile_lock,
+    seed_profile,
+)
+from facebook_marketplace_scraper.window import browsing_window, window_seconds
 
 logger = logging.getLogger(__name__)
 
@@ -408,6 +416,9 @@ class FacebookMarketplaceCollector:
         export: Callable[[list[RawAdvertisement]], None] | None = None,
         check_known: Callable[[BrowserContext, set[str]], Awaitable[None]] | None = None,
     ) -> list[RawAdvertisement]:
+        if window_seconds(self._settings) <= 0:
+            logger.info("Outside Facebook collection hours in Asia/Bangkok, skipping")
+            return []
         state = Path(self._settings.facebook_storage_state)
         directory = state.with_name(state.name + ".progress")
         with profile_lock(directory), closing(sqlite3.connect(directory / "history.sqlite3")) as db:
@@ -424,11 +435,15 @@ class FacebookMarketplaceCollector:
                     db.execute("INSERT INTO listings VALUES (?, ?)",
                                (raw.external_id, raw.model_dump_json()))
 
+            collected = []
             try:
-                async with self.browser_context() as context:
-                    collected = await self._fetch_from_context(
-                        context, known, check_known=check_known, on_listing=save_listing,
-                    )
+                async with browsing_window(self._settings) as allowed:
+                    if not allowed:
+                        return []
+                    async with self.browser_context() as context:
+                        collected = await self._fetch_from_context(
+                            context, known, check_known=check_known, on_listing=save_listing,
+                        )
             except (FacebookRestrictionError, FacebookSessionExpiredError):
                 self.pause_path.touch(mode=0o600)
                 raise
@@ -475,11 +490,12 @@ class FacebookMarketplaceCollector:
                 launch_options["executable_path"] = executable
             context_options = {"locale": "ru-RU", "timezone_id": "Asia/Bangkok"}
             if profile:
-                with profile_lock(profile):
+                with browser_profile_lock(profile) as remember_owner:
                     context = await playwright.chromium.launch_persistent_context(
                         user_data_dir=str(profile), **launch_options, **context_options,
                     )
                     try:
+                        remember_owner()
                         if not initialized and storage_state.is_file():
                             await seed_profile(context, storage_state)
                         context.set_default_timeout(self._settings.facebook_page_timeout_seconds * 1000)

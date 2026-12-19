@@ -3,7 +3,6 @@ import stat
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-
 from facebook_marketplace_scraper import cli
 from facebook_marketplace_scraper.models import RawAdvertisement
 from facebook_marketplace_scraper.photos import browser_photos
@@ -83,7 +82,8 @@ async def test_pause_survives_restart_until_verified_login(tmp_path, monkeypatch
 
     from facebook_marketplace_scraper import collector, login
 
-    settings = cli.Settings(facebook_storage_state=str(tmp_path / "state.json"))
+    settings = cli.Settings(facebook_storage_state=str(tmp_path / "state.json"),
+                            facebook_start_hour=0, facebook_end_hour=24)
     monkeypatch.setattr(login, "get_settings", lambda: settings)
     monkeypatch.setattr("builtins.input", lambda _: "")
     page = MagicMock(url="https://www.facebook.com/marketplace/")
@@ -124,7 +124,8 @@ async def test_pause_survives_restart_until_verified_login(tmp_path, monkeypatch
 async def test_resume_after_interrupt_and_failed_export(tmp_path, monkeypatch):
     from contextlib import asynccontextmanager
 
-    settings = cli.Settings(_env_file=None, facebook_storage_state=str(tmp_path / "state.json"))
+    settings = cli.Settings(_env_file=None, facebook_storage_state=str(tmp_path / "state.json"),
+                            facebook_start_hour=0, facebook_end_hour=24)
     monkeypatch.setattr(cli, "Settings", lambda: settings)
     cls = cli.FacebookMarketplaceCollector
     opened = []

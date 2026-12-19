@@ -266,7 +266,7 @@ _FEED_SCROLL = """target => {
 _CLICK_POINT = """(element, center) => {
     if (center) element.scrollIntoView({block: 'center', inline: 'nearest', behavior: 'instant'});
     const box = element.getBoundingClientRect();
-    let reason = 'outside_viewport_or_too_small';
+    let reason = 'outside_viewport_or_too_small', blocker = 'unknown';
     for (const rect of element.getClientRects()) {
         const left = Math.max(0, rect.left), right = Math.min(innerWidth, rect.right);
         const top = Math.max(0, rect.top), bottom = Math.min(innerHeight, rect.bottom);
@@ -276,7 +276,17 @@ _CLICK_POINT = """(element, center) => {
             for (const fx of [0.5, 0.25, 0.75, 0.1, 0.9]) {
                 const x = left + (right - left) * fx, y = top + (bottom - top) * fy;
                 const hit = document.elementFromPoint(x, y);
-                if (!hit || !element.contains(hit)) continue;
+                if (!hit || !element.contains(hit)) {
+                    if (hit && blocker === 'unknown') {
+                        if (hit.closest('dialog,[role="dialog"]')) blocker = 'dialog';
+                        else if (hit.closest('nav,header,[role="navigation"]')) blocker = 'navigation';
+                        else if (hit.closest('button,[role="button"]')) blocker = 'button';
+                        else if (hit.closest('a')) blocker = 'link';
+                        else if (hit.closest('img,video')) blocker = 'media';
+                        else blocker = 'other';
+                    }
+                    continue;
+                }
                 const control = hit.closest('a, button, input, select, textarea, [role="button"]');
                 if (control && control !== element && element.contains(control)) {
                     reason = 'nested_control';
@@ -286,7 +296,7 @@ _CLICK_POINT = """(element, center) => {
             }
         }
     }
-    return {reason};
+    return {reason, blocker};
 }"""
 
 
@@ -299,6 +309,7 @@ async def click_visible_control(
 ) -> None:
     """Use normal Playwright actionability checks even when a tile is partly covered."""
     deadline = asyncio.get_running_loop().time() + timeout / 1000
+    blocker = "unknown"
     for attempt in range(5):
         await check_facebook_page(page)
         reason = "control_disappeared"
@@ -315,12 +326,16 @@ async def click_visible_control(
             point = await control.evaluate(_CLICK_POINT, attempt == 1, timeout=remaining)
             if "reason" in point:
                 reason = point["reason"]
+                blocker = point.get("blocker", "unknown")
                 continue
             await control.click(position=point, timeout=remaining)
             return
         if attempt < 4:
             await page.wait_for_timeout(250)
-    raise _ListingFailure(reason)
+    error = _ListingFailure(reason)
+    if reason == "covered":
+        error.blocker = blocker
+    raise error
 
 
 _MORE = re.compile(r"^(?:See more|Ещё|Еще|Показать ещё|Показать еще|ดูเพิ่มเติม)$", re.IGNORECASE)
@@ -360,6 +375,15 @@ async def _open_from_feed(page: Page, candidate: dict, timeout: int) -> Locator:
     link = page.locator(
         f'a[href*="{path}/"]:visible, a[href$="{path}"]:visible, a[href*="{path}?"]:visible'
     )
+    if "visible_ids" in candidate:
+        # Compare the same selector as discovery, including already known tiles.
+        current = await page.locator(candidate["feed_selector"]).evaluate_all(
+            r"""nodes => nodes.filter(a => ["www.facebook.com", "facebook.com", "m.facebook.com"]
+                     .includes(a.hostname)).map(a => a.pathname.match(/^\/marketplace\/item\/(\d+)\/?$/)?.[1])
+                     .filter(Boolean)"""
+        )
+        before, now = candidate["visible_ids"], set(current)
+        candidate["feed_delta"] = (len(before - now), len(now - before))
     if not await link.count():
         # Inspect only on failure. A later DOM sample cannot prove why a tile vanished.
         reason = await page.locator('a[href*="/marketplace/item/"]').evaluate_all(
@@ -431,6 +455,8 @@ class FacebookMarketplaceCollector:
         self._outcomes: Counter[str] = Counter()
         self._stages: Counter[str] = Counter()
         self._failures: Counter[str] = Counter()
+        self.feed_stats = {key: Counter() for key in ("rent", "sale", "seller")}
+        self.completed = False
         self._timezone = ZoneInfo("Asia/Bangkok")
 
     @property
@@ -565,6 +591,10 @@ class FacebookMarketplaceCollector:
         self._stages.update(discovered=0, open_attempted=0, opened=0, open_failed=0,
                             read_failed=0, saved=0)
         self._failures.clear()
+        self.completed = False
+        for counts in self.feed_stats.values():
+            counts.clear()
+        seen_by_feed = {key: set() for key in self.feed_stats}
         self.seen_external_ids = set()
         completed = False
         page = await context.new_page()
@@ -578,6 +608,15 @@ class FacebookMarketplaceCollector:
         async def visit(candidate):
             nonlocal browsing_visits
             identifier = candidate["id"]
+            origin = listing_type or "seller"
+            stats = self.feed_stats[origin]
+            if identifier not in seen_by_feed[origin]:
+                stats["discovered"] += 1
+                seen_by_feed[origin].add(identifier)
+                if identifier in known_external_ids:
+                    stats["known"] += 1
+                elif identifier not in kinds:
+                    stats["unique_new"] += 1
             if identifier not in kinds:
                 self._stages["discovered"] += 1
             categories = kinds.setdefault(identifier, set())
@@ -594,10 +633,22 @@ class FacebookMarketplaceCollector:
             if len(attempted) == 1 or len(attempted) % 10 == 0:
                 logger.info("Facebook details attempted=%d limit=%d", len(attempted),
                             self._settings.facebook_detail_limit)
+            stats["attempted"] += 1
+            candidate["origin"] = origin
             advertisement = await self._fetch_detail(page, candidate)
+            if "feed_delta" in candidate:
+                removed, added = candidate["feed_delta"]
+                stats["compared"] += 1
+                if removed or added:
+                    stats["changed"] += 1
+                    stats["removed"] += removed
+                    stats["added"] += added
+                    logger.info("Facebook feed before open run=%s source=%s removed=%d added=%d",
+                                self.run_id, origin, removed, added)
             if advertisement is not None:
                 if on_listing:
                     await on_listing(advertisement)
+                stats["accepted"] += 1
                 advertisements[identifier] = advertisement
                 if (candidate.get("additional_visit")
                         and self._settings.facebook_photo_browsing_enabled
@@ -649,6 +700,9 @@ class FacebookMarketplaceCollector:
             completed = True
             return list(advertisements.values())
         finally:
+            self.completed = completed
+            logger.info("Facebook feed statistics run=%s feeds=%s",
+                        self.run_id, json.dumps(self.feed_stats, sort_keys=True))
             logger.info(
                 "Facebook collection summary run=%s completed=%s candidates=%d known=%d "
                 "attempted=%d outcomes=%s stages=%s failures=%s",
@@ -856,7 +910,8 @@ class FacebookMarketplaceCollector:
                     items = [batch.pop(key) for key in priority_ids if key in batch]
                     items.extend(batch.values())
                     for item in items[:limit - len(rendered)]:
-                        current = dict(item, feed_url=page.url, additional_visit=additional)
+                        current = dict(item, feed_url=page.url, additional_visit=additional,
+                                       visible_ids=visible_ids, feed_selector=selector)
                         if visit:
                             await visit(current)
                         rendered.add(item["id"])
@@ -887,6 +942,7 @@ class FacebookMarketplaceCollector:
         candidate: dict[str, Any],
     ) -> RawAdvertisement | None:
         self._stages["open_attempted"] += 1
+        stats = self.feed_stats.get(candidate.get("origin"))
         candidate["open_stage"] = "find_link" if "feed_url" in candidate else "navigate"
         opened = False
         try:
@@ -899,6 +955,8 @@ class FacebookMarketplaceCollector:
                 root = await _open_from_feed(page, candidate, navigation_timeout)
                 opened = True
                 self._stages["opened"] += 1
+                if stats is not None:
+                    stats["opened"] += 1
                 title = (await root.locator("h1").first.inner_text(timeout=5000)).strip()
                 body = await _read_listing_body(page, root, title)
             else:
@@ -909,6 +967,8 @@ class FacebookMarketplaceCollector:
                 title = (await title_locator.inner_text(timeout=15000)).strip()
                 opened = True
                 self._stages["opened"] += 1
+                if stats is not None:
+                    stats["opened"] += 1
             detail = parse_detail_text(body, title)
             # The heading can render before the publication metadata.
             for _ in range(2):
@@ -930,9 +990,17 @@ class FacebookMarketplaceCollector:
             reason = error.message if isinstance(error, _ListingFailure) else type(error).__name__
             self._stages[failure] += 1
             self._failures[f"{phase}.{reason}"] += 1
+            if stats is not None:
+                stats[failure] += 1
+                stats[f"{phase}.{reason}"] += 1
+                if hasattr(error, "blocker"):
+                    stats[f"blocker.{error.blocker}"] += 1
+                if reason == "link_missing" and any(candidate.get("feed_delta", ())):
+                    stats["missing_after_change"] += 1
             self._record_outcome(candidate, failure)
-            logger.warning("Facebook item failed run=%s item=%s phase=%s reason=%s",
-                           self.run_id, candidate["id"], phase, reason)
+            logger.warning("Facebook item failed run=%s item=%s phase=%s reason=%s source=%s blocker=%s",
+                           self.run_id, candidate["id"], phase, reason, candidate.get("origin"),
+                           getattr(error, "blocker", None))
             return None
 
         published_label = detail["published_label"]
@@ -945,6 +1013,8 @@ class FacebookMarketplaceCollector:
         price_label = marketplace_price_label(body, title)
         text = listing_text(title, description, price_label)
         if not text:
+            if stats is not None:
+                stats["empty_text"] += 1
             self._record_outcome(candidate, "empty_text", published_label)
             return None
         seller_profile_url = None

@@ -6,6 +6,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from playwright.async_api import async_playwright
+
 from facebook_marketplace_scraper.collector import (
     FacebookMarketplaceCollector,
     FacebookRestrictionError,
@@ -17,7 +19,6 @@ from facebook_marketplace_scraper.feed import (
     json_documents,
 )
 from facebook_marketplace_scraper.profile import profile_lock
-from playwright.async_api import async_playwright
 
 
 def listing(identifier, amount=10000, city="Pattaya"):
@@ -266,6 +267,9 @@ async def test_seller_stream_shares_detail_limit(monkeypatch, enabled):
     result = await collector._fetch_from_context(context, {"9"}, check_known=check)
     assert len(result) == 3
     assert [call.args[1]["id"] for call in fetch.call_args_list] == ["1", "2", "3"]
+    assert collector.feed_stats["seller"]["unique_new"] == 3
+    assert collector.feed_stats["seller"]["known"] == 1
+    assert collector.feed_stats["seller"]["attempted"] == 2
     seller.assert_awaited_once()
     assert seller.await_args.args == (feed, "https://www.facebook.com/marketplace/profile/10/")
     assert seller.await_args.kwargs["browse"] is enabled
@@ -442,7 +446,11 @@ async def test_blocked_card_never_clicks_overlay(offline_page):
       <div style="position:fixed;inset:0" onclick="window.wrong=true"></div>"""))
     await page.goto("https://www.facebook.com/marketplace/")
     collector = FacebookMarketplaceCollector(Settings(_env_file=None))
-    assert await collector._fetch_detail(page, {"id": "42", "feed_url": page.url}) is None
+    candidate = {"id": "42", "feed_url": page.url, "origin": "rent",
+                 "visible_ids": {"42", "43"}, "feed_selector": "a:visible"}
+    assert await collector._fetch_detail(page, candidate) is None
+    assert candidate["feed_delta"] == (1, 0)
+    assert collector.feed_stats["rent"]["blocker.other"] == 1
     assert not await page.evaluate("window.wrong")
     assert collector._outcomes["open_failed"] == 1
     assert collector._failures == {"click.covered": 1}
@@ -464,8 +472,9 @@ async def test_missing_and_hidden_links_have_distinct_outcomes(offline_page):
 
 
 async def test_failure_after_open_is_read_failure(monkeypatch, caplog):
-    from facebook_marketplace_scraper import collector as facebook
     from playwright.async_api import Error
+
+    from facebook_marketplace_scraper import collector as facebook
 
     collector = FacebookMarketplaceCollector(Settings(_env_file=None))
     page = MagicMock(url="feed")
@@ -547,8 +556,9 @@ async def test_feed_replacement_after_return(offline_page, caplog):
 
 
 async def test_failed_return_is_separate_from_read_failure(monkeypatch):
-    from facebook_marketplace_scraper import collector as facebook
     from playwright.async_api import Error
+
+    from facebook_marketplace_scraper import collector as facebook
 
     collector = FacebookMarketplaceCollector(Settings(_env_file=None))
     page = MagicMock(close=AsyncMock(), goto=AsyncMock(), evaluate=AsyncMock())

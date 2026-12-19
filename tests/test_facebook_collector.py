@@ -231,7 +231,7 @@ async def test_known_listings_are_seen_without_opening_details(monkeypatch, incl
     if include_new:
         assert result == [advertisement]
         fetch_detail.assert_awaited_once_with(
-            feed_page, {"id": "new", "feed_kinds": {"rent", "sale"}},
+            feed_page, {"id": "new", "origin": "rent", "feed_kinds": {"rent", "sale"}},
         )
         assert context.new_page.await_count == 1
     else:
@@ -353,7 +353,10 @@ def test_relative_days(label, minutes):
     ("https://www.facebook.com/marketplace/", "Ваш аккаунт временно заблокирован"),
 ])
 def test_restriction_signals_raise(url, body):
-    from facebook_marketplace_scraper.collector import FacebookRestrictionError, check_facebook_restriction
+    from facebook_marketplace_scraper.collector import (
+        FacebookRestrictionError,
+        check_facebook_restriction,
+    )
 
     with pytest.raises(FacebookRestrictionError):
         check_facebook_restriction(url, body)
@@ -368,7 +371,10 @@ def test_ordinary_listing_is_not_a_restriction():
 
 
 def test_russian_automation_warning_from_screenshot():
-    from facebook_marketplace_scraper.collector import FacebookRestrictionError, check_facebook_restriction
+    from facebook_marketplace_scraper.collector import (
+        FacebookRestrictionError,
+        check_facebook_restriction,
+    )
 
     with pytest.raises(FacebookRestrictionError, match="restriction_notice"):
         check_facebook_restriction(
@@ -386,7 +392,10 @@ def test_russian_automation_warning_from_screenshot():
 async def test_detail_restriction_aborts_before_reading_heading():
     from unittest.mock import AsyncMock, MagicMock
 
-    from facebook_marketplace_scraper.collector import FacebookMarketplaceCollector, FacebookRestrictionError
+    from facebook_marketplace_scraper.collector import (
+        FacebookMarketplaceCollector,
+        FacebookRestrictionError,
+    )
     from facebook_marketplace_scraper.config import Settings
 
     page = MagicMock()
@@ -410,7 +419,10 @@ async def test_feed_navigation_timeout_still_detects_checkpoint():
 
     from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
-    from facebook_marketplace_scraper.collector import FacebookMarketplaceCollector, FacebookRestrictionError
+    from facebook_marketplace_scraper.collector import (
+        FacebookMarketplaceCollector,
+        FacebookRestrictionError,
+    )
     from facebook_marketplace_scraper.config import Settings
 
     page = MagicMock()
@@ -563,7 +575,10 @@ async def test_browser_context_only_collector_saves_session(tmp_path, monkeypatc
 async def test_visible_login_form_stops_collection_without_redirect():
     from unittest.mock import AsyncMock, MagicMock
 
-    from facebook_marketplace_scraper.collector import FacebookSessionExpiredError, check_facebook_page
+    from facebook_marketplace_scraper.collector import (
+        FacebookSessionExpiredError,
+        check_facebook_page,
+    )
 
     page = MagicMock(url="https://www.facebook.com/marketplace/")
     page.locator.return_value.inner_text = AsyncMock(return_value="Marketplace")
